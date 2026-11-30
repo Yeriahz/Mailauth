@@ -59,11 +59,31 @@ def _combo(
     )
 
 
+# Breakage-risk findings read the PUBLISHED p, the strongest interpretation:
+# receivers still on RFC 7489 ignore t=y and enforce it. When t=y is set, the
+# sentence is only true of that receiver class, so it says which.
+TEST_MODE_RISK_NOTE = {
+    "quarantine": (
+        " This record also sets t=y: receivers that implement RFC 9989 apply p=none "
+        "while it is set, so this applies at receivers still on RFC 7489, which "
+        "ignore t=y and quarantine."
+    ),
+    "reject": (
+        " This record also sets t=y: receivers that implement RFC 9989 quarantine "
+        "instead of rejecting while it is set, and receivers still on RFC 7489 "
+        "ignore t=y and reject."
+    ),
+}
+
+
 def interaction_findings(result: DomainResult) -> list[Finding]:
     """Findings that only exist when two checks are read together."""
     findings: list[Finding] = []
     policy = result.dmarc.policy
     enforcing = policy in ("quarantine", "reject")
+    test_mode_note = (
+        TEST_MODE_RISK_NOTE.get(policy, "") if result.dmarc.policy_test_mode else ""
+    )
 
     # A domain asking receivers to reject unauthenticated mail, whose own mail
     # carries no signature we can find, is one forwarding hop from dropping its
@@ -84,7 +104,7 @@ def interaction_findings(result: DomainResult) -> list[Finding]:
                 "DKIM is what keeps a forwarded message authenticated. If outbound "
                 "mail really is unsigned, an enforcing DMARC policy risks the domain's "
                 "own forwarded mail being rejected. Worth confirming before treating "
-                "the enforcing policy as a finished deployment.",
+                "the enforcing policy as a finished deployment." + test_mode_note,
             )
         )
 
@@ -117,7 +137,7 @@ def interaction_findings(result: DomainResult) -> list[Finding]:
                 "Mail is being acted on by receivers and nobody is collecting the "
                 "reports that would show which senders are affected. If a legitimate "
                 "sender starts failing, the first signal will be a person saying their "
-                "mail never arrived.",
+                "mail never arrived." + test_mode_note,
             )
         )
 

@@ -612,12 +612,15 @@ QUARANTINE_LINE = (
 )
 REJECT_LINE = "There is a DMARC record set to reject - failing mail is refused."
 QUARANTINE_TEST_MODE_LINE = (
-    "There is a DMARC record set to quarantine, test mode - failing mail is to be "
-    "treated as suspicious, but t=y asks receivers not to act on that yet."
+    "There is a DMARC record set to quarantine, test mode - receivers that "
+    "implement RFC 9989 apply p=none while t=y is set, so failing mail is "
+    "delivered normally; receivers still on RFC 7489 ignore t=y and treat it as "
+    "suspicious."
 )
 REJECT_TEST_MODE_LINE = (
-    "There is a DMARC record set to reject, test mode - failing mail is to be "
-    "refused, but t=y asks receivers not to act on that yet."
+    "There is a DMARC record set to reject, test mode - receivers that implement "
+    "RFC 9989 quarantine failing mail instead of refusing it while t=y is set; "
+    "receivers still on RFC 7489 ignore t=y and refuse it."
 )
 
 # Every unqualified claim that the published policy is being applied, as found by

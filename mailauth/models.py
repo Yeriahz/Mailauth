@@ -9,6 +9,7 @@ lets the whole test suite run offline against constructed values.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -75,6 +76,33 @@ class Posture(StrEnum):
     NON_SENDING = "non-sending"
     UNRESOLVED = "unresolved"
 
+
+# Findings that make SPF evaluation fail outright (RFC 7208): several records
+# (4.5), more than 10 lookups (4.6.4), more than 2 void lookups (4.6.4, SHOULD),
+# a syntax error, an include loop (which exhausts the lookup limit), and an
+# include whose target publishes several records or none at all (5.2).
+SPF_PERMERROR_CODES = frozenset(
+    {
+        "spf.multiple_records",
+        "spf.lookup_limit_exceeded",
+        "spf.void_limit_exceeded",
+        "spf.syntax_error",
+        "spf.include_loop",
+        "spf.nested_multiple",
+        "spf.unresolved_include",
+    }
+)
+
+DMARC_POLICIES = ("none", "quarantine", "reject")
+
+# RFC 9989 section 4.7: with t=y, receivers apply one step less.
+_TEST_MODE_STEP_DOWN = {"reject": "quarantine", "quarantine": "none", "none": "none"}
+
+# mailto:local@host, with the RFC 7489 size suffix tolerated (RFC 9989 dropped
+# it from the grammar, and a record that still carries it is common).
+_VALID_RUA_RE = re.compile(
+    r"^mailto:[^@\s!,;]+@[^@\s!,;]+\.[^@\s!,;]+(?:![0-9]+[kmgt]?)?$", re.IGNORECASE
+)
 
 # Findings whose sentence asserts that no DKIM key exists. A partial sweep can
 # score them; it cannot state them. See DomainResult.stated_findings.
@@ -225,6 +253,21 @@ class SpfResult:
         """False when an include could not be read, so `lookups` is only a floor."""
         return not any(f.code == "spf.include_unreachable" for f in self.findings)
 
+    @property
+    def permerror(self) -> bool | None:
+        """Whether evaluating this record ends in permerror (RFC 7208).
+
+        True when a finding that forces permerror is present, which an
+        unreadable include cannot undo. None when none was seen but an include
+        could not be read, so the walk is incomplete. A domain with no SPF
+        record has no permerror: its result is "none", reported elsewhere.
+        """
+        if not self.records:
+            return False
+        if any(f.code in SPF_PERMERROR_CODES for f in self.findings):
+            return True
+        return None if not self.lookups_complete else False
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "records": list(self.records),
@@ -291,12 +334,79 @@ class DmarcResult:
     def subdomain_policy(self) -> str:
         return self.tags.get("sp", "").lower()
 
+    # -- effective policy (RFC 9989 section 4.7) ---------------------------
+    #
+    # What a receiver implementing RFC 9989 applies to failing mail, as opposed
+    # to what the record publishes. Read as the protection a domain can count
+    # on: receivers still on RFC 7489 ignore t and apply the published policy,
+    # which is never weaker, so this is the floor across both classes.
+    #
+    #   t=y            reject -> quarantine, quarantine -> none, none unchanged;
+    #                  the same step-down applies to sp and np
+    #   p missing      treated as p=none (4.7)
+    #   p invalid      p=none if rua holds a valid URI, else no DMARC
+    #                  processing at all (4.10.1)
+    #   several records, or no record: no DMARC processing
+
+    @property
+    def has_valid_rua(self) -> bool:
+        """Whether rua holds at least one syntactically valid mailto: URI."""
+        return any(
+            _VALID_RUA_RE.match(uri.strip()) for uri in self.tags.get("rua", "").split(",")
+        )
+
+    def _published_base(self) -> str:
+        """The p policy before test mode is applied, or "absent"."""
+        if self.record is None or self.record_count > 1:
+            return "absent"
+        if "p" not in self.tags:
+            return "none"
+        if self.policy in DMARC_POLICIES:
+            return self.policy
+        return "none" if self.has_valid_rua else "absent"
+
+    def _stepped(self, base: str) -> str:
+        if base == "absent" or not self.policy_test_mode:
+            return base
+        return _TEST_MODE_STEP_DOWN[base]
+
+    @property
+    def effective_policy(self) -> str:
+        """none, quarantine, reject, or absent (no DMARC processing)."""
+        return self._stepped(self._published_base())
+
+    @property
+    def effective_subdomain_policy(self) -> str:
+        """The effective policy for existing subdomains: sp, else p."""
+        base = self._published_base()
+        if base == "absent":
+            return base
+        sp = self.subdomain_policy
+        return self._stepped(sp if sp in DMARC_POLICIES else base)
+
+    @property
+    def effective_nonexistent_policy(self) -> str:
+        """The effective policy for subdomains that do not exist: np, else sp, else p."""
+        base = self._published_base()
+        if base == "absent":
+            return base
+        np = self.tags.get("np", "").lower()
+        sp = self.subdomain_policy
+        if np in DMARC_POLICIES:
+            chosen = np
+        elif sp in DMARC_POLICIES:
+            chosen = sp
+        else:
+            chosen = base
+        return self._stepped(chosen)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "record": self.record,
             "record_count": self.record_count,
             "tags": dict(self.tags),
             "external_reporting": [e.to_dict() for e in self.external],
+            "effective_policy": self.effective_policy,
         }
 
 

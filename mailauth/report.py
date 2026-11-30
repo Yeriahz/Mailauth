@@ -43,14 +43,19 @@ POLICY_STATE = {
     "quarantine": "quarantine - failing mail is treated as suspicious",
     "reject": "reject - failing mail is refused",
 }
+# RFC 9989 section 4.7: with t=y, receivers that implement it apply one step
+# less than the published policy. Receivers still on RFC 7489 ignore t=y. Both
+# classes are named, because a sentence true of one is false of the other.
 POLICY_STATE_TEST_MODE = {
     "quarantine": (
-        "quarantine, test mode - failing mail is to be treated as suspicious, but "
-        "t=y asks receivers not to act on that yet"
+        "quarantine, test mode - receivers that implement RFC 9989 apply p=none "
+        "while t=y is set, so failing mail is delivered normally; receivers still "
+        "on RFC 7489 ignore t=y and treat it as suspicious"
     ),
     "reject": (
-        "reject, test mode - failing mail is to be refused, but t=y asks receivers "
-        "not to act on that yet"
+        "reject, test mode - receivers that implement RFC 9989 quarantine failing "
+        "mail instead of refusing it while t=y is set; receivers still on RFC 7489 "
+        "ignore t=y and refuse it"
     ),
 }
 

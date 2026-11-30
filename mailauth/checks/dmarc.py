@@ -35,34 +35,62 @@ MAILTO_RE = re.compile(r"^mailto:([^!\s]+)(?:!(\d+[kmgt]?))?$", re.IGNORECASE)
 
 # -- the p findings' copy ---------------------------------------------------
 #
-# An enforcing policy gets a second detail, used when and only when the record
-# also sets t=y. The default text states what the record asks receivers to do,
-# which on a t=y record is the opposite of what the record asks: t=y asks them
-# not to apply it. Saying it plainly there would contradict dmarc.policy_test_mode
-# on the same page, and the contradiction is not a matter of emphasis - one of
-# the two sentences would be false.
+# The scored policy finding follows the EFFECTIVE policy (DmarcResult.
+# effective_policy): what a receiver implementing RFC 9989 applies, which is the
+# protection a domain can count on across both receiver classes. RFC 9989
+# section 4.7 makes t=y a receiver rule, not only an owner expectation: "a policy
+# of 'quarantine' will be applied" for p=reject, and "a policy of 'none'" for
+# p=quarantine. So p=quarantine; t=y is scored as dmarc.policy_none, and
+# p=reject; t=y as dmarc.policy_quarantine, each with a detail naming both
+# receiver classes. Breakage-risk findings in engine.py stay on the published p,
+# because receivers still on RFC 7489 ignore t and enforce it.
 #
-# The test mode variants stay short on purpose. dmarc.policy_test_mode carries
-# the full explanation of why the two receiver classes differ, and it is emitted
-# on exactly the records these are selected for, so repeating it here would print
-# the same paragraph twice on one page.
+# dmarc.policy_test_mode still carries the full explanation of why the two
+# receiver classes differ, so these stay short.
 POLICY_QUARANTINE_DETAIL = (
     "Failing mail is asked to be treated as suspicious rather than delivered normally."
 )
 POLICY_QUARANTINE_TEST_MODE_DETAIL = (
-    "The record requests that failing mail be treated as suspicious. It also sets "
-    "t=y, which asks receivers not to apply that request, so this policy is "
-    "published but not necessarily in effect."
+    "The record publishes p=quarantine and sets t=y. Receivers that implement "
+    "RFC 9989 apply p=none while t=y is set, so failing mail reaches the inbox as "
+    "usual. Receivers still on RFC 7489 ignore t=y and quarantine it. Protection "
+    "is counted at the weaker of the two."
 )
 # p=reject carries no detail outside test mode: the title says what the policy is
-# and there is nothing further to add. The variant exists because t=y makes the
-# published policy conditional, which the title alone cannot convey.
+# and there is nothing further to add.
 POLICY_REJECT_DETAIL = ""
 POLICY_REJECT_TEST_MODE_DETAIL = (
-    "The record requests that failing mail be rejected. It also sets t=y, which "
-    "asks receivers not to apply that request, so this policy is published but "
-    "not necessarily in effect."
+    "The record publishes p=reject and sets t=y. Receivers that implement RFC 9989 "
+    "quarantine failing mail instead of rejecting it while t=y is set. Receivers "
+    "still on RFC 7489 ignore t=y and reject it. Protection is counted at the "
+    "weaker of the two."
 )
+
+
+def _invalid_policy_detail(tags: dict[str, str], has_valid_rua: bool) -> str:
+    """What receivers do with a record whose p tag is missing or unrecognised."""
+    if "p" not in tags:
+        return (
+            "RFC 9989 receivers read a record with no p tag as p=none: reports are "
+            "sent if a rua address is set, and nothing is blocked. Receivers still "
+            "on RFC 7489 do the same only when a valid rua is present, and otherwise "
+            "apply no DMARC processing at all."
+        )
+    if has_valid_rua:
+        return (
+            "Because the record has a valid reporting address, receivers act as if "
+            "it said p=none: reports are sent, and nothing is blocked."
+        )
+    return (
+        "With no valid reporting address either, receivers apply no DMARC "
+        "processing to this domain at all, as if no record were published."
+    )
+
+
+STEP_DOWN_TEXT = {
+    "reject": "p=reject is applied as quarantine",
+    "quarantine": "p=quarantine is applied as none",
+}
 
 
 def is_dmarc_record(text: str) -> bool:
@@ -214,6 +242,7 @@ def check(resolver: Resolver, domain: str) -> DmarcResult:
     # emitted at all. A second predicate could drift from this one and put the
     # two findings back into contradiction, which is the failure being fixed.
     test_mode = DmarcResult(tags=tags).policy_test_mode
+    has_valid_rua = DmarcResult(tags=tags).has_valid_rua
 
     # -- policy ------------------------------------------------------------
     if policy not in VALID_POLICIES:
@@ -223,9 +252,36 @@ def check(resolver: Resolver, domain: str) -> DmarcResult:
                 Severity.CRITICAL,
                 Confidence.HIGH,
                 "The DMARC record has no valid p tag",
-                "A record without a policy of none, quarantine or reject is discarded "
-                "by receivers, so the domain is treated as having no DMARC at all.",
+                _invalid_policy_detail(tags, has_valid_rua),
                 p=tags.get("p", "(absent)"),
+            )
+        )
+    elif test_mode and policy == "quarantine":
+        # Effective p=none (RFC 9989 section 4.7): scored as monitoring only.
+        findings.append(
+            _finding(
+                "dmarc.policy_none",
+                Severity.WARNING,
+                Confidence.HIGH,
+                "DMARC policy is effectively p=none (p=quarantine in test mode)",
+                POLICY_QUARANTINE_TEST_MODE_DETAIL,
+                published="quarantine",
+                t=tags.get("t", ""),
+                effective="none",
+            )
+        )
+    elif test_mode and policy == "reject":
+        # Effective p=quarantine (RFC 9989 section 4.7).
+        findings.append(
+            _finding(
+                "dmarc.policy_quarantine",
+                Severity.OK,
+                Confidence.HIGH,
+                "DMARC policy is effectively p=quarantine (p=reject in test mode)",
+                POLICY_REJECT_TEST_MODE_DETAIL,
+                published="reject",
+                t=tags.get("t", ""),
+                effective="quarantine",
             )
         )
     elif policy == "none":
@@ -248,9 +304,7 @@ def check(resolver: Resolver, domain: str) -> DmarcResult:
                 Severity.OK,
                 Confidence.HIGH,
                 "DMARC policy is p=quarantine",
-                POLICY_QUARANTINE_TEST_MODE_DETAIL
-                if test_mode
-                else POLICY_QUARANTINE_DETAIL,
+                POLICY_QUARANTINE_DETAIL,
             )
         )
     else:
@@ -260,7 +314,7 @@ def check(resolver: Resolver, domain: str) -> DmarcResult:
                 Severity.OK,
                 Confidence.HIGH,
                 "DMARC policy is p=reject",
-                POLICY_REJECT_TEST_MODE_DETAIL if test_mode else POLICY_REJECT_DETAIL,
+                POLICY_REJECT_DETAIL,
             )
         )
 
@@ -287,12 +341,12 @@ def check(resolver: Resolver, domain: str) -> DmarcResult:
                 Confidence.HIGH,
                 "DMARC record is in test mode (t=y)",
                 f"This record publishes p={policy} and also sets t=y. Under RFC 9989 "
-                f"that tag asks receivers not to apply the published policy while the "
-                f"domain owner is testing. Receivers that have not implemented "
-                f"RFC 9989 ignore tags they do not recognise and apply p={policy} as "
-                f"published. How this domain's failing mail is actually handled "
-                f"therefore differs between receivers, and cannot be determined from "
-                f"DNS alone.",
+                f"section 4.7 receivers apply one step less while the domain owner is "
+                f"testing: {STEP_DOWN_TEXT[policy]}. Receivers that have not "
+                f"implemented RFC 9989 ignore tags they do not recognise and apply "
+                f"p={policy} as published. How this domain's failing mail is actually "
+                f"handled therefore differs between receivers, and cannot be "
+                f"determined from DNS alone.",
                 t=tags.get("t", ""),
             )
         )

@@ -247,11 +247,12 @@ def test_a_resolver_failure_produces_no_absence_finding() -> None:
 # ---------------------------------------------------------------------------
 # the t tag: RFC 9989 policy test mode
 #
-# t=y asks receivers not to apply the published policy while the owner tests
-# (RFC 9989 section 4.7). A receiver still on RFC 7489 treats t as an unknown
-# tag and MUST ignore it (section 6.3), applying the policy as published. The
-# tool records that the tag is present; it does not compute an effective policy,
-# because the text defines an owner expectation rather than a receiver rule.
+# t=y asks receivers to apply one step less than the published policy while the
+# owner tests (RFC 9989 section 4.7: "a policy of 'quarantine' will be applied"
+# for p=reject, "a policy of 'none'" for p=quarantine). A receiver still on
+# RFC 7489 treats t as an unknown tag and MUST ignore it (section 6.3), applying
+# the policy as published. The scored policy finding follows the effective
+# policy, the weaker of the two; see DmarcResult.effective_policy.
 # ---------------------------------------------------------------------------
 
 MUST_FIRE = [
@@ -400,25 +401,28 @@ def test_a_dkim_key_in_test_mode_does_not_trip_the_dmarc_guard() -> None:
 # the p finding's copy under test mode
 #
 # The default detail on an enforcing p states what the record asks receivers to
-# do. On a t=y record it asks the opposite, so the default text is false there
-# and contradicts dmarc.policy_test_mode on the same page. Each enforcing policy
-# gets one alternative detail, selected on the same predicate that gates
-# dmarc.policy_test_mode. Nothing else about either finding varies.
+# do. On a t=y record RFC 9989 receivers apply one step less, so the default
+# text is false there for that receiver class. Each enforcing policy gets one
+# alternative detail naming both classes, carried by the finding for the
+# effective policy, and selected on the same predicate that gates
+# dmarc.policy_test_mode.
 # ---------------------------------------------------------------------------
 
 QUARANTINE_DETAIL = (
     "Failing mail is asked to be treated as suspicious rather than delivered normally."
 )
 QUARANTINE_TEST_MODE_DETAIL = (
-    "The record requests that failing mail be treated as suspicious. It also sets "
-    "t=y, which asks receivers not to apply that request, so this policy is "
-    "published but not necessarily in effect."
+    "The record publishes p=quarantine and sets t=y. Receivers that implement "
+    "RFC 9989 apply p=none while t=y is set, so failing mail reaches the inbox as "
+    "usual. Receivers still on RFC 7489 ignore t=y and quarantine it. Protection "
+    "is counted at the weaker of the two."
 )
 REJECT_DETAIL = ""
 REJECT_TEST_MODE_DETAIL = (
-    "The record requests that failing mail be rejected. It also sets t=y, which "
-    "asks receivers not to apply that request, so this policy is published but "
-    "not necessarily in effect."
+    "The record publishes p=reject and sets t=y. Receivers that implement RFC 9989 "
+    "quarantine failing mail instead of rejecting it while t=y is set. Receivers "
+    "still on RFC 7489 ignore t=y and reject it. Protection is counted at the "
+    "weaker of the two."
 )
 
 # The sentence that was false on a t=y record. It must not survive anywhere on
@@ -438,12 +442,12 @@ def dmarc_detail(record: str, code: str) -> str:
     [
         (
             "v=DMARC1; p=quarantine; t=y; rua=mailto:r@example.com",
-            "dmarc.policy_quarantine",
+            "dmarc.policy_none",
             QUARANTINE_TEST_MODE_DETAIL,
         ),
         (
             "v=DMARC1; p=reject; t=y; rua=mailto:r@example.com",
-            "dmarc.policy_reject",
+            "dmarc.policy_quarantine",
             REJECT_TEST_MODE_DETAIL,
         ),
     ],

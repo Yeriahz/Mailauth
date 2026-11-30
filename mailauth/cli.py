@@ -54,8 +54,10 @@ OUTPUT_FIELDS = [
     "spf_present",
     "spf_all",
     "spf_lookups",
+    "spf_permerror",
     "dmarc_present",
     "dmarc_policy",
+    "dmarc_effective_policy",
     "dmarc_rua",
     "dkim_keys_found",
     "dkim_keys_unreadable",
@@ -468,10 +470,23 @@ def result_to_row(result: DomainResult) -> dict[str, str]:
             if result.spf.lookups_complete
             else f">={result.spf.lookups}"
         ),
+        # Whether SPF evaluation fails outright, from the findings that force it.
+        "spf_permerror": (
+            UNKNOWN
+            if result.error or result.spf.permerror is None
+            else ("yes" if result.spf.permerror else "no")
+        ),
         "dmarc_present": (
             UNKNOWN if "DMARC" in unobserved else ("yes" if result.dmarc.record else "no")
         ),
         "dmarc_policy": UNKNOWN if "DMARC" in unobserved else result.dmarc.policy,
+        # What an RFC 9989 receiver applies, the weaker reading: t=y steps the
+        # published policy down one level. A fact, not a sales verdict.
+        "dmarc_effective_policy": (
+            UNKNOWN
+            if "DMARC" in unobserved or result.error
+            else result.dmarc.effective_policy
+        ),
         "dmarc_rua": "yes" if result.dmarc.tags.get("rua") else "no",
         # Usable keys only. This column answers "does this domain have DKIM", and
         # a malformed record or an empty delegation is not a yes.
