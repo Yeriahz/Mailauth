@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from mailauth.checks.dmarc import parse_tags
 from mailauth.engine import check_domain
 from mailauth.models import DmarcResult, DomainResult, Posture, SpfResult
 from mailauth.providers import PROVIDERS_BY_KEY
@@ -1285,3 +1286,45 @@ def test_the_guard_catches_the_sentence_it_was_written_for() -> None:
         "tag is what is keeping this domain's own forwarded mail from being refused."
     )
     assert [p for p in TAG_PREVENTION_PHRASES if p in shipped]
+
+
+# ---------------------------------------------------------------------------
+# an unsigned test-mode domain is offered nothing that drops the brake
+#
+# The test-mode block used to append its rung and fall through into the
+# escalation branch and both repair branches. A domain told on its first rung to
+# keep t=y was then handed further rungs whose values carry no t tag at all - the
+# page contradicting itself inside one section.
+#
+# test_no_rung_offered_to_an_unsigned_domain_removes_its_test_mode_brake above
+# could not see it: that compares each value against one exact string,
+# strip_test_mode_tag(record), and the fall-through rungs are regenerated
+# canonical records that match no such string. This asserts the property instead
+# - every value still parses as in test mode - which is the claim that name makes.
+# ---------------------------------------------------------------------------
+
+TEST_MODE_RECORDS = [
+    "v=DMARC1; p=quarantine; t=y; rua=mailto:r@example.com",
+    "v=DMARC1; p=reject; t=y; rua=mailto:r@example.com",
+    "v=DMARC1; p=reject; t=y",
+    "v=DMARC1; p=reject; t=y; pct=20; rua=mailto:r@example.com",
+    "v=DMARC1; p=quarantine; t=y; adkim=s; ruf=mailto:f@example.com; rua=mailto:r@example.com",
+]
+
+
+@pytest.mark.parametrize("record", TEST_MODE_RECORDS, ids=TEST_MODE_RECORDS)
+def test_every_rung_offered_to_an_unsigned_test_mode_domain_keeps_the_t_tag(
+    record: str, weights: Weights
+) -> None:
+    before = assess(record, weights, dkim=False)
+    assert before.dmarc.policy_test_mode, "fixture is not in test mode"
+
+    rungs = dmarc_rollout("x.test", before)
+
+    # Without this the loop below passes vacuously on an empty list, which is a
+    # guard that cannot fail.
+    assert rungs, "no rungs offered at all"
+
+    for rung in rungs:
+        still_braked = DmarcResult(tags=parse_tags(rung.value)).policy_test_mode
+        assert still_braked, f"{rung.stage} -> {rung.value}"

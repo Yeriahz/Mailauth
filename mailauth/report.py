@@ -300,6 +300,16 @@ def dmarc_rollout(domain: str, result: DomainResult) -> list[RecordSuggestion]:
                 )
             )
         else:
+            # No reports are coming to a domain with no rua, so the usual "until
+            # the reports show it passing DKIM" cannot be promised to it. The
+            # missing address is already reported as dmarc.no_rua from the checks
+            # layer; only the sentence changes here.
+            until = (
+                "leave it as it is until outbound mail is signed and the reports "
+                "show it passing DKIM"
+                if has_rua
+                else "leave it as it is until outbound mail is signed"
+            )
             suggestions.append(
                 RecordSuggestion(
                     host="_dmarc",
@@ -313,12 +323,18 @@ def dmarc_rollout(domain: str, result: DomainResult) -> list[RecordSuggestion]:
                         f"p={policy} as published, so some forwarded mail may already be "
                         f"refused - a reason to finish the DKIM step below sooner, not a "
                         f"reason to relax. The value above is what is published today; "
-                        f"leave it as it is until outbound mail is signed and the reports "
-                        f"show it passing DKIM. Removing the tag then is what makes the "
+                        f"{until}. Removing the tag then is what makes the "
                         f"policy apply everywhere."
                     ),
                 )
             )
+            # A domain told to keep the brake on gets this rung and no others.
+            # Falling through reaches the escalation and repair branches below,
+            # whose values carry no t tag at all - so the page would say keep the
+            # tag, then hand over records with it gone. Those branches are left
+            # exactly as they are for every other domain; they are simply never
+            # reached from here.
+            return suggestions
 
     if policy == "quarantine":
         suggestions.append(
