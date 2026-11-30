@@ -140,8 +140,11 @@ def interaction_findings(result: DomainResult) -> list[Finding]:
 
     # A sending domain with neither mechanism aligned has nothing for DMARC to
     # pass on, whatever the policy says.
+    # The title says the domain receives mail, which only an answered MX lookup
+    # establishes: an unreadable MX is read as sending for advice, not as fact.
     if (
         result.posture == Posture.SENDING
+        and not result.mx.status.is_our_fault
         and not result.spf.present
         and not result.dkim.any_key_found
         and result.dkim.observed
@@ -172,6 +175,12 @@ def determine_posture(result: DomainResult) -> Posture:
     """
     if result.error:
         return Posture.UNRESOLVED
+    if result.mx.status.is_our_fault:
+        # Whether this domain receives mail was never observed. Read it as
+        # sending: the non-sending track ends in lockdown records (SPF -all, a
+        # DMARC reject for a domain nobody mails from), and suggesting those on
+        # the strength of a failed lookup could cut off a live firm's mail.
+        return Posture.SENDING
     if result.mx.null_mx:
         return Posture.NON_SENDING
     if not result.mx.targets and not result.spf.records:

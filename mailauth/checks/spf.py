@@ -395,13 +395,19 @@ def check(resolver: Resolver, domain: str, txt_values: list[str]) -> SpfResult:
     state = walker.walk(records[0], domain)
 
     # -- lookup budget -----------------------------------------------------
+    # An include that could not be read was not counted, so the total is a
+    # floor. Over the limit or near it is still true of a floor; "within
+    # limits" is not, and is never said about an incomplete count.
+    complete = not any(code == "spf.include_unreachable" for code, _ in state.notes)
+    at_least = "" if complete else "at least "
     if state.lookups > LOOKUP_LIMIT:
         findings.append(
             _finding(
                 "spf.lookup_limit_exceeded",
                 Severity.CRITICAL,
                 Confidence.HIGH,
-                f"SPF needs {state.lookups} DNS lookups, above the limit of {LOOKUP_LIMIT}",
+                f"SPF needs {at_least}{state.lookups} DNS lookups, above the limit of "
+                f"{LOOKUP_LIMIT}",
                 "Receivers stop evaluating and return permerror once the limit is "
                 "passed. In practice the record behaves as though it were not there.",
                 lookups=str(state.lookups),
@@ -413,13 +419,14 @@ def check(resolver: Resolver, domain: str, txt_values: list[str]) -> SpfResult:
                 "spf.lookup_limit_near",
                 Severity.WARNING,
                 Confidence.HIGH,
-                f"SPF uses {state.lookups} of the {LOOKUP_LIMIT} available DNS lookups",
+                f"SPF uses {at_least}{state.lookups} of the {LOOKUP_LIMIT} available DNS "
+                f"lookups",
                 "Adding one more sending service would push this over the limit, at "
                 "which point the record stops evaluating.",
                 lookups=str(state.lookups),
             )
         )
-    else:
+    elif complete:
         findings.append(
             _finding(
                 "spf.lookup_limit_ok",

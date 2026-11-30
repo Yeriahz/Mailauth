@@ -120,8 +120,32 @@ UNOBSERVED_NOUNS = {
 
 
 def unobserved(result: DomainResult) -> set[str]:
-    """The areas this run got no answer about, by DomainResult's own definition."""
-    return set(result.unobserved_areas)
+    """The areas this page may say nothing definite about.
+
+    DomainResult's own list, plus DKIM when the sweep was partial: scored, but
+    not complete enough to tell a client that no key exists.
+    """
+    missing = set(result.unobserved_areas)
+    if not result.dkim.can_state_absence:
+        missing.add("DKIM")
+    return missing
+
+
+# A sweep where the provider's selectors answered but others did not. The plain
+# unobserved line would say the lookup failed, which is only partly true.
+DKIM_PARTIAL_LINE = (
+    "Some of the DKIM lookups failed rather than returning an answer, so whether "
+    "this domain publishes a key is not known yet. Re-run the review before "
+    "relying on this page."
+)
+
+# Shown in place of an SPF record when there is none and the MX lookup failed:
+# the record depends on who handles the mail, which that lookup would show.
+SPF_NEEDS_MX_LINE = (
+    "No SPF record can be suggested yet. The right record depends on which "
+    "service handles this domain's mail, and the MX lookup that would show it "
+    "failed on this run. Re-run the review first."
+)
 
 
 def unobserved_line(area: str) -> str:
@@ -448,6 +472,12 @@ def spf_suggestion(
     """Suggest an SPF record, using the detected provider's documented include."""
     suggestions: list[RecordSuggestion] = []
 
+    if not result.spf.records and "MX" in unobserved(result):
+        # With no provider to build from, the fallback below is v=spf1 -all,
+        # which is only right for a domain that sends no mail - and whether
+        # this one does is exactly what the failed MX lookup would have shown.
+        return suggestions
+
     if not result.spf.records:
         if provider and provider.spf_record:
             suggestions.append(
@@ -528,11 +558,12 @@ def dkim_suggestion(result: DomainResult, provider: Provider | None) -> list[str
     if result.dkim.any_key_found:
         found = ", ".join(k.selector for k in result.dkim.usable_keys)
         return [f"A DKIM key is already published on: {found}."]
-    if not result.dkim.observed and not result.dkim.published_something:
+    if not result.dkim.can_state_absence and not result.dkim.published_something:
         # The probes that could have answered failed, so there is no state to
         # describe and no step to give: setup instructions here would assume a
         # key is missing. Kept as one line, not dropped, because the DMARC
-        # stages above point at this section.
+        # stages above point at this section. A partial sweep is the same case:
+        # a key at a selector that never answered was never ruled out.
         return [
             "Nothing can be suggested for DKIM yet, because the lookup failed on "
             "this run. Re-run the review before acting on anything that depends "
@@ -655,9 +686,19 @@ def _plain_state(result: DomainResult) -> list[str]:
             result.spf.all_qualifier or "",
             "It has no terminal all mechanism, so the result for anywhere else is neutral.",
         )
+        if result.spf.lookups_complete:
+            budget = (
+                f"It uses {result.spf.lookups} of the 10 DNS lookups a record is allowed."
+            )
+        else:
+            # An unreadable include was never counted, so the total is a floor.
+            budget = (
+                f"It uses at least {result.spf.lookups} of the 10 DNS lookups a record "
+                f"is allowed. An include could not be read on this run, so the full "
+                f"count is not known yet."
+            )
         lines.append(
-            f"There is an SPF record listing the authorised senders. {ending} "
-            f"It uses {result.spf.lookups} of the 10 DNS lookups a record is allowed."
+            f"There is an SPF record listing the authorised senders. {ending} {budget}"
         )
 
     if "DMARC" in missing:
@@ -730,6 +771,10 @@ def _dkim_state_lines(result: DomainResult) -> list[str]:
         # is not the same as nothing being there. Wildcard zones never reach
         # this function; the caller describes them.
         lines.append(unobserved_line("DKIM"))
+    elif not dkim.can_state_absence and not dkim.published_something:
+        # Scored, but some probes never answered, and a key at one of those
+        # names was never ruled out.
+        lines.append(DKIM_PARTIAL_LINE)
     elif not dkim.published_something:
         # Only say nothing was found when nothing was in fact retrieved. A
         # malformed or withdrawn key is something, and saying otherwise here
@@ -779,7 +824,7 @@ def _dkim_state_lines(result: DomainResult) -> list[str]:
 def _observations(result: DomainResult) -> list[tuple[str, str]]:
     """The gaps, phrased as observations, worst first."""
     out: list[tuple[str, str]] = []
-    for item in result.scored:
+    for item in result.stated_findings:
         if item.weight <= 0:
             continue
         if item.finding.severity == Severity.OK:
@@ -860,6 +905,11 @@ def render_markdown(result: DomainResult, firm_name: str | None = None) -> str:
         lines.append("")
         for suggestion in spf_records:
             lines.extend(_render_record(suggestion))
+    elif not result.spf.records and "MX" in unobserved(result):
+        lines.append("### SPF")
+        lines.append("")
+        lines.append(SPF_NEEDS_MX_LINE)
+        lines.append("")
     if dmarc_records:
         lines.append("### DMARC")
         lines.append("")
@@ -878,16 +928,21 @@ def render_markdown(result: DomainResult, firm_name: str | None = None) -> str:
         needs_signing = not (result.dkim.any_key_found and result.dkim.observed)
         # A failed DKIM lookup keeps the gate, but not the claim that nothing is
         # signing: that was never observed. Wildcard zones keep the text below.
-        dkim_lookup_failed = not result.dkim.observed and not result.dkim.wildcard
+        dkim_lookup_failed = not result.dkim.can_state_absence and not result.dkim.wildcard
         for suggestion in dmarc_records:
             if needs_signing and dkim_lookup_failed and "p=quarantine" in suggestion.value:
                 lines.append("**Before stage 2 - confirm DKIM**")
                 lines.append("")
+                failed_how = (
+                    "Not every DKIM lookup answered on this run"
+                    if result.dkim.observed
+                    else "The DKIM lookup failed on this run"
+                )
                 lines.append(
-                    "The DKIM lookup failed on this run, so whether mail from this "
-                    "domain is signed is not known. Re-run the review and settle that "
-                    "before publishing either of the enforcing records below: they ask "
-                    "receiving servers to act on mail that fails authentication."
+                    f"{failed_how}, so whether mail from this domain is signed is not "
+                    f"known. Re-run the review and settle that before publishing "
+                    f"either of the enforcing records below: they ask receiving "
+                    f"servers to act on mail that fails authentication."
                 )
                 lines.append("")
             elif needs_signing and "p=quarantine" in suggestion.value:

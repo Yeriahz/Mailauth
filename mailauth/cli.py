@@ -30,7 +30,7 @@ from typing import Any
 from . import __version__
 from .dns_client import DnsClient
 from .engine import check_domain
-from .models import SEVERITY_MARK, DomainResult, Posture, Severity
+from .models import SEVERITY_MARK, DomainResult, Posture, QueryStatus, Severity
 from .report import render_html, render_markdown
 from .scoring import Weights, WeightsError, explain, load_weights, score
 from .store import Store, diff_runs
@@ -431,13 +431,18 @@ UNKNOWN = "unknown"
 
 def result_to_row(result: DomainResult) -> dict[str, str]:
     """Flatten a result into the CSV columns."""
-    findings = "; ".join(item.finding.title for item in result.scored if item.weight > 0)
+    findings = "; ".join(
+        item.finding.title for item in result.stated_findings if item.weight > 0
+    )
     unobserved = set(result.unobserved_areas)
     # A key read from a selector that did answer is still an observation, so the
     # cell only turns unknown when nothing usable came back, or when a wildcard
-    # makes every answer meaningless.
+    # makes every answer meaningless. A partial sweep that found nothing is
+    # unknown too: an empty cell here reads as "no DKIM".
     dkim_keys = ",".join(k.selector for k in result.dkim.usable_keys)
-    if "DKIM" in unobserved and (result.dkim.wildcard or not dkim_keys):
+    if ("DKIM" in unobserved or not result.dkim.can_state_absence) and (
+        result.dkim.wildcard or not dkim_keys
+    ):
         dkim_keys = UNKNOWN
     return {
         # Blank for a non-sending domain: the column reads as cross-comparable
@@ -457,7 +462,12 @@ def result_to_row(result: DomainResult) -> dict[str, str]:
             else ("multiple" if len(result.spf.records) > 1 else "yes")
         ),
         "spf_all": f"{result.spf.all_qualifier}all" if result.spf.all_qualifier else "",
-        "spf_lookups": str(result.spf.lookups),
+        # A floor, not a count, when an include could not be read.
+        "spf_lookups": (
+            str(result.spf.lookups)
+            if result.spf.lookups_complete
+            else f">={result.spf.lookups}"
+        ),
         "dmarc_present": (
             UNKNOWN if "DMARC" in unobserved else ("yes" if result.dmarc.record else "no")
         ),
@@ -646,6 +656,12 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
         SpfResult,
     )
 
+    def status(value: Any) -> QueryStatus:
+        try:
+            return QueryStatus(str(value))
+        except ValueError:
+            return QueryStatus.EMPTY
+
     def probe(data: dict[str, Any] | None, name: str) -> RecordProbe:
         data = data or {}
         return RecordProbe(
@@ -653,7 +669,32 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
             present=bool(data.get("present", False)),
             record=data.get("record"),
             tags={str(k): str(v) for k, v in (data.get("tags") or {}).items()},
+            status=status(data.get("status", "empty")),
         )
+
+    def finding(item: dict[str, Any]) -> Finding:
+        return Finding(
+            code=str(item.get("code", "")),
+            area=str(item.get("area", "")),
+            severity=Severity(item.get("severity", "info")),
+            confidence=Confidence(item.get("confidence", "high")),
+            title=str(item.get("title", "")),
+            detail=str(item.get("detail", "")),
+            evidence={str(k): str(v) for k, v in (item.get("evidence") or {}).items()},
+        )
+
+    # Every finding goes back to the check that raised it. The report reads
+    # failure state from these - an unreachable DMARC lookup, an MX that never
+    # answered - and a rebuild that drops them renders a stored run as though
+    # every lookup had succeeded and found nothing.
+    by_area: dict[str, list[Finding]] = {}
+    for item in payload.get("findings") or []:
+        rebuilt = finding(item)
+        by_area.setdefault(rebuilt.area, []).append(rebuilt)
+    core_areas = ("MX", "SPF", "DMARC", "DKIM", "COMBINED")
+    extras_findings = [
+        f for area, items in by_area.items() if area not in core_areas for f in items
+    ]
 
     mx_data = payload.get("mx") or {}
     dkim_data = payload.get("dkim") or {}
@@ -665,18 +706,22 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
     for item in payload.get("scored_findings") or []:
         scored.append(
             ScoredFinding(
-                finding=Finding(
-                    code=str(item.get("code", "")),
-                    area=str(item.get("area", "")),
-                    severity=Severity(item.get("severity", "info")),
-                    confidence=Confidence(item.get("confidence", "high")),
-                    title=str(item.get("title", "")),
-                    detail=str(item.get("detail", "")),
-                ),
+                finding=finding(item),
                 weight=int(item.get("weight", 0)),
                 rationale=str(item.get("rationale", "")),
             )
         )
+
+    # Runs stored before decisive selectors were persisted: reproduce the
+    # verdict that run reached, since the inputs to recompute it are gone.
+    probe_failures = [str(s) for s in dkim_data.get("probe_failed_selectors") or []]
+    if "decisive_selectors" in dkim_data:
+        decisive = [str(s) for s in dkim_data.get("decisive_selectors") or []]
+    elif "DKIM" in (payload.get("unobserved_areas") or []):
+        decisive = list(probe_failures)
+    else:
+        decisive = []
+    stored_score = payload.get("score")
 
     return DomainResult(
         domain=str(payload.get("domain", "")),
@@ -696,17 +741,21 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
             ],
             provider=mx_data.get("provider"),
             null_mx=bool(mx_data.get("null_mx", False)),
+            status=status(mx_data.get("status", "empty")),
+            findings=by_area.get("MX", []),
         ),
         spf=SpfResult(
             records=[str(r) for r in spf_data.get("records") or []],
             lookups=int(spf_data.get("dns_lookups", 0)),
             void_lookups=int(spf_data.get("void_lookups", 0)),
             all_qualifier=spf_data.get("all_qualifier"),
+            findings=by_area.get("SPF", []),
         ),
         dmarc=DmarcResult(
             record=dmarc_data.get("record"),
             record_count=int(dmarc_data.get("record_count", 0)),
             tags={str(k): str(v) for k, v in (dmarc_data.get("tags") or {}).items()},
+            findings=by_area.get("DMARC", []),
         ),
         dkim=DkimResult(
             selectors_tried=[str(s) for s in dkim_data.get("selectors_tried") or []],
@@ -723,6 +772,9 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
                 for k in dkim_data.get("keys") or []
             ],
             wildcard=bool(dkim_data.get("wildcard_domainkey", False)),
+            findings=by_area.get("DKIM", []),
+            probe_failures=probe_failures,
+            decisive_selectors=decisive,
         ),
         extras=ExtrasResult(
             tlsrpt=probe(extras_data.get("tlsrpt"), "_smtp._tls"),
@@ -731,9 +783,14 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
             ),
             bimi=probe(extras_data.get("bimi"), "default._bimi"),
             dnssec=extras_data.get("dnssec_authenticated"),
+            findings=extras_findings,
         ),
+        combo=by_area.get("COMBINED", []),
         scored=scored,
-        score=int(payload.get("score", 0)),
+        # None for a non-sending domain; int(None) used to crash `report` on any
+        # run that held a parked domain.
+        score=None if stored_score is None else int(stored_score),
+        raw_score=int(payload.get("raw_score", 0)),
         risk=str(payload.get("risk", "low")),
         confidence=float(payload.get("confidence", 1.0)),
         confidence_label=Confidence(payload.get("confidence_label", "high")),

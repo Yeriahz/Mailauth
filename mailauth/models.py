@@ -76,6 +76,12 @@ class Posture(StrEnum):
     UNRESOLVED = "unresolved"
 
 
+# Findings whose sentence asserts that no DKIM key exists. A partial sweep can
+# score them; it cannot state them. See DomainResult.stated_findings.
+DKIM_ABSENCE_CODES = frozenset(
+    {"dkim.none_found", "combo.enforcing_without_dkim", "combo.no_authentication_at_all"}
+)
+
 SEVERITY_RANK: dict[Severity, int] = {
     Severity.CRITICAL: 0,
     Severity.WARNING: 1,
@@ -213,6 +219,11 @@ class SpfResult:
     @property
     def present(self) -> bool:
         return len(self.records) == 1
+
+    @property
+    def lookups_complete(self) -> bool:
+        """False when an include could not be read, so `lookups` is only a floor."""
+        return not any(f.code == "spf.include_unreachable" for f in self.findings)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -430,6 +441,21 @@ class DkimResult:
         """Whether this domain has a DKIM key a receiver could use."""
         return bool(self.usable_keys)
 
+    @property
+    def can_state_absence(self) -> bool:
+        """Whether "no key was found" may be said to a client.
+
+        Stricter than `observed`, which decides what is scored. A sweep can be
+        observed - the provider's own selectors answered - while other selectors
+        timed out, and a key published at one of those names was never ruled out.
+        Scoring keeps that sweep at low confidence; a sentence telling a client
+        their mail is unsigned needs every probe answered, unless the sweep found
+        a key record anyway, in which case nothing absent is being claimed.
+        """
+        if not self.observed:
+            return False
+        return self.published_something or not self.probe_failures
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "selectors_tried": list(self.selectors_tried),
@@ -441,6 +467,9 @@ class DkimResult:
             "unreadable_key_count": len(self.unreadable_keys),
             "delegation_without_key_count": len(self.delegations_without_key),
             "probe_failed_selectors": list(self.probe_failures),
+            # Persisted so a stored run can recompute `observed` exactly. Without
+            # it a rebuilt result treats every failed probe as decisive.
+            "decisive_selectors": list(self.decisive_selectors),
         }
 
 
@@ -564,6 +593,19 @@ class DomainResult:
     passthrough: dict[str, str] = field(default_factory=dict)
 
     @property
+    def stated_findings(self) -> list[ScoredFinding]:
+        """The scored findings this run may state as facts on a page or a CSV row.
+
+        Everything in `scored` except findings that rest on a DKIM absence the
+        sweep could not establish (see DkimResult.can_state_absence). Those stay
+        in the score, at the confidence the check gave them; they are only kept
+        out of sentences that would tell a client their mail is unsigned.
+        """
+        if self.dkim.can_state_absence:
+            return list(self.scored)
+        return [s for s in self.scored if s.finding.code not in DKIM_ABSENCE_CODES]
+
+    @property
     def findings(self) -> list[Finding]:
         """Every finding from every check, worst severity first."""
         collected = [
@@ -619,7 +661,9 @@ class DomainResult:
         """The single highest-weighted finding, for a one-line summary."""
         if self.error:
             return self.error
-        ranked = sorted(self.scored, key=lambda s: s.weight, reverse=True)
+        # stated_findings, not scored: a headline is a sentence, and a partial
+        # DKIM sweep may score an absence it cannot state.
+        ranked = sorted(self.stated_findings, key=lambda s: s.weight, reverse=True)
         for item in ranked:
             if item.weight > 0:
                 return item.finding.title
