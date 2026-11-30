@@ -423,9 +423,22 @@ def read_input_rows(path: str) -> list[dict[str, str]]:
         return rows
 
 
+# Written into a column whose area this run got no answer about. "no", "0" or an
+# empty cell there would read as a confirmed absence, and a timed-out lookup is
+# not one.
+UNKNOWN = "unknown"
+
+
 def result_to_row(result: DomainResult) -> dict[str, str]:
     """Flatten a result into the CSV columns."""
     findings = "; ".join(item.finding.title for item in result.scored if item.weight > 0)
+    unobserved = set(result.unobserved_areas)
+    # A key read from a selector that did answer is still an observation, so the
+    # cell only turns unknown when nothing usable came back, or when a wildcard
+    # makes every answer meaningless.
+    dkim_keys = ",".join(k.selector for k in result.dkim.usable_keys)
+    if "DKIM" in unobserved and (result.dkim.wildcard or not dkim_keys):
+        dkim_keys = UNKNOWN
     return {
         # Blank for a non-sending domain: the column reads as cross-comparable
         # and that comparison is meaningless. raw_score carries the ordering.
@@ -437,7 +450,7 @@ def result_to_row(result: DomainResult) -> dict[str, str]:
         "posture": str(result.posture),
         "headline": result.headline,
         "mx_provider": result.mx.provider or "",
-        "mx_count": str(len(result.mx.targets)),
+        "mx_count": UNKNOWN if "MX" in unobserved else str(len(result.mx.targets)),
         "spf_present": (
             "no"
             if not result.spf.records
@@ -445,17 +458,27 @@ def result_to_row(result: DomainResult) -> dict[str, str]:
         ),
         "spf_all": f"{result.spf.all_qualifier}all" if result.spf.all_qualifier else "",
         "spf_lookups": str(result.spf.lookups),
-        "dmarc_present": "yes" if result.dmarc.record else "no",
-        "dmarc_policy": result.dmarc.policy,
+        "dmarc_present": (
+            UNKNOWN if "DMARC" in unobserved else ("yes" if result.dmarc.record else "no")
+        ),
+        "dmarc_policy": UNKNOWN if "DMARC" in unobserved else result.dmarc.policy,
         "dmarc_rua": "yes" if result.dmarc.tags.get("rua") else "no",
         # Usable keys only. This column answers "does this domain have DKIM", and
         # a malformed record or an empty delegation is not a yes.
-        "dkim_keys_found": ",".join(k.selector for k in result.dkim.usable_keys),
+        "dkim_keys_found": dkim_keys,
         "dkim_keys_unreadable": str(len(result.dkim.unreadable_keys)),
         "dkim_delegations_without_key": str(len(result.dkim.delegations_without_key)),
         "dkim_selectors_tried": str(len(result.dkim.selectors_tried)),
-        "tlsrpt": "yes" if result.extras.tlsrpt.present else "no",
-        "mtasts": "yes" if result.extras.mtasts.dns.present else "no",
+        "tlsrpt": (
+            UNKNOWN
+            if "TLS-RPT" in unobserved
+            else ("yes" if result.extras.tlsrpt.present else "no")
+        ),
+        "mtasts": (
+            UNKNOWN
+            if "MTA-STS" in unobserved
+            else ("yes" if result.extras.mtasts.dns.present else "no")
+        ),
         "dnssec": (
             ""
             if result.extras.dnssec is None

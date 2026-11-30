@@ -145,7 +145,23 @@ def check(
 
     # -- TLS-RPT -----------------------------------------------------------
     tlsrpt = _probe(resolver, "_smtp._tls", domain, "v=tlsrptv1")
-    if has_mx and not tlsrpt.present:
+    if tlsrpt.status.is_our_fault:
+        # The query failed rather than answering, so there is no record to call
+        # absent. Mirrors dmarc.unreachable and mx.unreachable: weight 0, and the
+        # report says the lookup failed instead of saying nothing is published.
+        findings.append(
+            _finding(
+                "tlsrpt.unreachable",
+                "TLS-RPT",
+                Severity.INFO,
+                Confidence.LOW,
+                "The TLS-RPT record could not be read from this vantage point",
+                "The lookup failed rather than returning an answer, so nothing can be "
+                "said about this domain's TLS-RPT record.",
+                status=str(tlsrpt.status),
+            )
+        )
+    elif has_mx and not tlsrpt.present:
         findings.append(
             _finding(
                 "tlsrpt.absent",
@@ -174,7 +190,21 @@ def check(
     sts_dns = _probe(resolver, "_mta-sts", domain, "v=stsv1")
     mtasts = MtaStsResult(dns=sts_dns)
 
-    if has_mx and not sts_dns.present:
+    if sts_dns.status.is_our_fault:
+        # Same reasoning as tlsrpt.unreachable above.
+        findings.append(
+            _finding(
+                "mtasts.unreachable",
+                "MTA-STS",
+                Severity.INFO,
+                Confidence.LOW,
+                "The MTA-STS record could not be read from this vantage point",
+                "The lookup failed rather than returning an answer, so nothing can be "
+                "said about this domain's MTA-STS record.",
+                status=str(sts_dns.status),
+            )
+        )
+    elif has_mx and not sts_dns.present:
         findings.append(
             _finding(
                 "mtasts.absent",

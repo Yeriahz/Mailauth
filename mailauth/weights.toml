@@ -629,6 +629,14 @@ weight = 1
 confidence = "high"
 rationale = "Published but names nowhere to send reports."
 
+[findings."tlsrpt.unreachable"]
+weight = 0
+confidence = "low"
+rationale = """
+A failure of our vantage point, not a missing record. Weight 0, matching
+dmarc.unreachable and mx.unreachable: scoring it as tlsrpt.absent would charge
+a prospect for our network conditions."""
+
 [findings."mtasts.absent"]
 weight = 3
 confidence = "high"
@@ -659,6 +667,14 @@ rationale = "The correct first stage of an MTA-STS rollout."
 weight = 2
 confidence = "high"
 rationale = "Mode none withdraws a previously published policy."
+
+[findings."mtasts.unreachable"]
+weight = 0
+confidence = "low"
+rationale = """
+A failure of our vantage point, not a missing record. Weight 0, matching
+dmarc.unreachable and mx.unreachable: scoring it as mtasts.absent would charge
+a prospect for our network conditions."""
 
 [findings."bimi.no_logo"]
 weight = 0

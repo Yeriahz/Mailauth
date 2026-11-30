@@ -102,6 +102,38 @@ class RecordSuggestion:
         }
 
 
+# -- areas a run failed to observe -------------------------------------------
+#
+# A lookup that timed out, was refused or errored returned no answer, and "no
+# answer" is not "no record". DomainResult.unobserved_areas is the one place
+# that decides which areas are in that state, so every rendering below reads it
+# rather than re-deriving it: an area in the set gets the line built here and no
+# absence sentence, record value, rollout or setup step. Re-running is the only
+# honest next step for an area nothing was learned about.
+UNOBSERVED_NOUNS = {
+    "DMARC": "DMARC record",
+    "MX": "MX records",
+    "DKIM": "DKIM keys",
+    "TLS-RPT": "TLS-RPT record",
+    "MTA-STS": "MTA-STS record",
+}
+
+
+def unobserved(result: DomainResult) -> set[str]:
+    """The areas this run got no answer about, by DomainResult's own definition."""
+    return set(result.unobserved_areas)
+
+
+def unobserved_line(area: str) -> str:
+    """The plain-language line that stands in for an area that was not observed."""
+    noun = UNOBSERVED_NOUNS.get(area, f"{area} record")
+    return (
+        f"The lookup for this domain's {noun} failed rather than returning an "
+        f"answer, so nothing can be said about it yet. Re-run the review before "
+        f"relying on this page."
+    )
+
+
 def strip_test_mode_tag(record: str) -> str:
     """Return `record` with its t tag removed and every other byte left alone.
 
@@ -131,7 +163,13 @@ def dmarc_rollout(domain: str, result: DomainResult) -> list[RecordSuggestion]:
     A domain already at p=quarantine does not need to be told to go back to
     p=none. The rollout starts from the current state and describes the next
     step, then the one after.
+
+    A run that could not read the DMARC record has no current state to start
+    from, so it gets no rollout at all. Starting it at p=none would hand a
+    domain already at p=reject a record that undoes its policy.
     """
+    if "DMARC" in unobserved(result):
+        return []
     rollout = load_rollout()
     policy = result.dmarc.policy
     has_rua = bool(result.dmarc.tags.get("rua"))
@@ -490,6 +528,16 @@ def dkim_suggestion(result: DomainResult, provider: Provider | None) -> list[str
     if result.dkim.any_key_found:
         found = ", ".join(k.selector for k in result.dkim.usable_keys)
         return [f"A DKIM key is already published on: {found}."]
+    if not result.dkim.observed and not result.dkim.published_something:
+        # The probes that could have answered failed, so there is no state to
+        # describe and no step to give: setup instructions here would assume a
+        # key is missing. Kept as one line, not dropped, because the DMARC
+        # stages above point at this section.
+        return [
+            "Nothing can be suggested for DKIM yet, because the lookup failed on "
+            "this run. Re-run the review before acting on anything that depends "
+            "on it."
+        ]
 
     lines: list[str] = []
     if result.dkim.revoked_keys:
@@ -550,7 +598,7 @@ def supporting_suggestions(domain: str, result: DomainResult) -> list[RecordSugg
     suggestions: list[RecordSuggestion] = []
     if result.posture != Posture.SENDING:
         return suggestions
-    if not result.extras.tlsrpt.present:
+    if not result.extras.tlsrpt.present and "TLS-RPT" not in unobserved(result):
         suggestions.append(
             RecordSuggestion(
                 host="_smtp._tls",
@@ -573,6 +621,7 @@ def supporting_suggestions(domain: str, result: DomainResult) -> list[RecordSugg
 def _plain_state(result: DomainResult) -> list[str]:
     """Describe what is currently published, in ordinary language."""
     lines: list[str] = []
+    missing = unobserved(result)
 
     if result.mx.null_mx:
         lines.append(
@@ -581,6 +630,8 @@ def _plain_state(result: DomainResult) -> list[str]:
     elif result.mx.targets:
         provider = result.mx.provider or result.mx.targets[0].host
         lines.append(f"Mail for this domain is handled by {provider}.")
+    elif "MX" in missing:
+        lines.append(unobserved_line("MX"))
     else:
         lines.append("This domain publishes no MX records, so it does not receive mail.")
 
@@ -609,7 +660,9 @@ def _plain_state(result: DomainResult) -> list[str]:
             f"It uses {result.spf.lookups} of the 10 DNS lookups a record is allowed."
         )
 
-    if not result.dmarc.record:
+    if "DMARC" in missing:
+        lines.append(unobserved_line("DMARC"))
+    elif not result.dmarc.record:
         lines.append(
             "There is no DMARC record. Nothing tells receiving servers what to do with "
             "mail that claims to be from this domain and fails the checks above, and "
@@ -642,6 +695,12 @@ def _plain_state(result: DomainResult) -> list[str]:
     else:
         lines.extend(_dkim_state_lines(result))
 
+    # Nothing above describes these two unless a lookup failed: their absence
+    # is reported in the observations, which a failed lookup no longer feeds.
+    for area in ("TLS-RPT", "MTA-STS"):
+        if area in missing:
+            lines.append(unobserved_line(area))
+
     return lines
 
 
@@ -666,6 +725,11 @@ def _dkim_state_lines(result: DomainResult) -> list[str]:
         size = f" The key is {bits[0]} bits." if bits else ""
         plural = "keys are" if len(usable) > 1 else "key is"
         lines.append(f"A DKIM signing {plural} published on the selector {found}.{size}")
+    elif not dkim.observed and not dkim.published_something:
+        # Nothing was retrieved because the probes that mattered failed, which
+        # is not the same as nothing being there. Wildcard zones never reach
+        # this function; the caller describes them.
+        lines.append(unobserved_line("DKIM"))
     elif not dkim.published_something:
         # Only say nothing was found when nothing was in fact retrieved. A
         # malformed or withdrawn key is something, and saying otherwise here
@@ -760,7 +824,16 @@ def render_markdown(result: DomainResult, firm_name: str | None = None) -> str:
     observations = _observations(result)
     lines.append("## What is missing or incomplete")
     lines.append("")
-    if not observations:
+    if not observations and unobserved(result) & {"DMARC", "DKIM"}:
+        # The sentence below says DKIM and DMARC are published, which nothing
+        # in this run established.
+        lines.append(
+            "Nothing stands out in what could be read, but not every record could "
+            "be assessed on this run, so this is not a clean result. Re-run the "
+            "review before relying on it."
+        )
+        lines.append("")
+    elif not observations:
         lines.append(
             "Nothing stands out. SPF, DKIM and DMARC are all published and the "
             "settings are consistent with each other."
@@ -803,8 +876,21 @@ def render_markdown(result: DomainResult, firm_name: str | None = None) -> str:
         # rungs depend on the DKIM step. Point at it here rather than moving it,
         # so the ladder still reads as one sequence.
         needs_signing = not (result.dkim.any_key_found and result.dkim.observed)
+        # A failed DKIM lookup keeps the gate, but not the claim that nothing is
+        # signing: that was never observed. Wildcard zones keep the text below.
+        dkim_lookup_failed = not result.dkim.observed and not result.dkim.wildcard
         for suggestion in dmarc_records:
-            if needs_signing and "p=quarantine" in suggestion.value:
+            if needs_signing and dkim_lookup_failed and "p=quarantine" in suggestion.value:
+                lines.append("**Before stage 2 - confirm DKIM**")
+                lines.append("")
+                lines.append(
+                    "The DKIM lookup failed on this run, so whether mail from this "
+                    "domain is signed is not known. Re-run the review and settle that "
+                    "before publishing either of the enforcing records below: they ask "
+                    "receiving servers to act on mail that fails authentication."
+                )
+                lines.append("")
+            elif needs_signing and "p=quarantine" in suggestion.value:
                 lines.append("**Before stage 2 - set up DKIM**")
                 lines.append("")
                 lines.append(
@@ -847,7 +933,16 @@ def render_markdown(result: DomainResult, firm_name: str | None = None) -> str:
 
     lines.append("## How this was assessed")
     lines.append("")
-    if result.score is None:
+    if result.score is None and "MX" in unobserved(result):
+        # Posture reads non-sending when MX could not be read and no SPF is
+        # published, but whether the domain receives mail was never observed.
+        lines.append(
+            f"The MX lookup failed, so whether this domain receives mail is not "
+            f"known, and it is not scored. Re-run the review before relying on "
+            f"this page. Aggregate confidence in what was read is "
+            f"{result.confidence:.0%}."
+        )
+    elif result.score is None:
         # No number for a domain that receives no mail. A score here would be
         # read against other firms' scores, and the comparison is meaningless:
         # the findings above describe a domain nobody sends mail to.
