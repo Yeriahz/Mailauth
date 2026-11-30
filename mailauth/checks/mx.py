@@ -36,6 +36,23 @@ def _finding(
     )
 
 
+# Hosted providers whose documented setup is ONE MX name fronting many servers.
+# A single MX pointing here is the provider's own instruction, not a single point
+# of failure, so it is not reported as one.
+#   smtp.google.com: Google Workspace since April 2023
+#     https://support.google.com/a/answer/174125
+#   *.mail.protection.outlook.com, *.mx.microsoft: Microsoft 365 (priority 0,
+#     the only MX) https://learn.microsoft.com/exchange/mail-flow-best-practices/
+_SINGLE_BY_DESIGN_EXACT = frozenset({"smtp.google.com"})
+_SINGLE_BY_DESIGN_SUFFIXES = (".mail.protection.outlook.com", ".mx.microsoft")
+
+
+def is_single_by_design(host: str) -> bool:
+    """True when a lone MX host is a provider endpoint documented as the only MX."""
+    host = host.lower().rstrip(".")
+    return host in _SINGLE_BY_DESIGN_EXACT or host.endswith(_SINGLE_BY_DESIGN_SUFFIXES)
+
+
 def parse_mx_value(value: str) -> tuple[int, str]:
     """Split the "10 mail.example.com" form the DNS client normalises MX rdata to."""
     preference, _, host = value.partition(" ")
@@ -135,16 +152,16 @@ def check(resolver: Resolver, domain: str, inspect_targets: bool = True) -> MxRe
         )
     )
 
-    if len(targets) == 1:
+    if len(targets) == 1 and not is_single_by_design(targets[0].host):
         findings.append(
             _finding(
                 "mx.single",
                 Severity.INFO,
                 Confidence.HIGH,
                 "Only one MX host is published",
-                "Mail delivery depends on that single host being reachable. Most "
-                "hosted providers publish several; a single host is common on "
-                "self-hosted and small reseller setups.",
+                "Mail delivery depends on that single host being reachable. Some "
+                "providers publish one name that fronts many servers; this host "
+                "is not recognised as one of them.",
             )
         )
 

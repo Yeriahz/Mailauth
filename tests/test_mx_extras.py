@@ -79,6 +79,39 @@ def test_single_mx_is_noted() -> None:
     assert "mx.single" in {f.code for f in result.findings}
 
 
+@pytest.mark.parametrize(
+    "host",
+    [
+        "smtp.google.com",
+        "SMTP.GOOGLE.COM.",
+        "example-com.mail.protection.outlook.com",
+        "example-com.o-v1.mx.microsoft",
+    ],
+)
+def test_single_mx_by_provider_design_is_not_noted(host: str) -> None:
+    """Google Workspace and Microsoft 365 document exactly one MX. Not a gap."""
+    zone = {("p.test", "MX"): [f"1 {host}"], (host.lower().rstrip("."), "A"): ["192.0.2.1"]}
+    result = mx.check(FakeResolver(zone), "p.test")
+    codes = {f.code for f in result.findings}
+    assert "mx.single" not in codes
+    assert "mx.present" in codes
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "aspmx.l.google.com",  # legacy Google set is five records; one alone is partial
+        "smtp.google.com.evil.test",
+        "mail.protection.outlook.com.example.test",
+        "notmx.microsoft.test",
+    ],
+)
+def test_single_mx_lookalikes_are_still_noted(host: str) -> None:
+    zone = {("q.test", "MX"): [f"1 {host}"], (host, "A"): ["192.0.2.1"]}
+    result = mx.check(FakeResolver(zone), "q.test")
+    assert "mx.single" in {f.code for f in result.findings}
+
+
 def test_two_mx_hosts_produce_no_single_host_finding() -> None:
     zone = {
         ("m.test", "MX"): ["10 a.m.test", "20 b.m.test"],
