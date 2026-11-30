@@ -28,12 +28,13 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .dns_client import DnsClient
+from .dns_client import DnsAuthoritativeTransport, DnsClient
 from .engine import check_domain
 from .models import SEVERITY_MARK, DomainResult, Posture, QueryStatus, Severity
 from .report import render_html, render_markdown
 from .scoring import Weights, WeightsError, explain, load_weights, score
 from .store import Store, diff_runs
+from .verify import Verifier
 
 LOG = logging.getLogger("mailauth")
 
@@ -122,6 +123,31 @@ def notice_if_active(args: argparse.Namespace) -> None:
             "server logs. Use it only where you have authorization.",
             file=sys.stderr,
         )
+
+
+def notice_if_verify(args: argparse.Namespace) -> None:
+    """Say plainly what --verify sends, and to whom."""
+    if getattr(args, "verify", False):
+        print(
+            "NOTICE: --verify asks each domain's own nameservers directly for the "
+            "records the findings rest on. These are ordinary DNS questions, the "
+            "same kind every receiving mail server asks, but they come from this "
+            "machine rather than through the resolver.",
+            file=sys.stderr,
+        )
+
+
+def build_verifier(args: argparse.Namespace) -> Verifier | None:
+    """The --verify pass, or None when it was not asked for."""
+    if not getattr(args, "verify", False):
+        return None
+    resolver = getattr(args, "resolver", None)
+    return Verifier(
+        DnsAuthoritativeTransport(
+            nameservers=[resolver] if resolver else None,
+            timeout=float(getattr(args, "timeout", 5.0)),
+        )
+    )
 
 
 def normalise_domain(raw: str) -> str:
@@ -227,6 +253,10 @@ def run_checks(
         else None
     )
 
+    # One verifier for the whole run: it holds no per-domain state, so every
+    # worker thread can share it.
+    verifier = build_verifier(args)
+
     def work(row: dict[str, str]) -> DomainResult:
         domain = row["domain"]
         passthrough = {k: v for k, v in row.items() if k != "domain"}
@@ -237,6 +267,7 @@ def run_checks(
                 extra_selectors=selectors,
                 active=getattr(args, "active", False),
                 passthrough=passthrough,
+                verifier=verifier,
             ),
             weights,
         )
@@ -299,11 +330,29 @@ def render_terminal(result: DomainResult, verbose: bool = False) -> str:
     )
     out.append("")
 
+    held = 0
     for finding in result.findings:
+        # A finding resting on a record --verify did not confirm is not printed
+        # as a fact: its title may say a record is missing, and that is the very
+        # thing the nameservers did not settle. The block below says why.
+        if result.is_unsettled(finding):
+            held += 1
+            continue
         out.append(f"{SEVERITY_MARK[finding.severity]} {finding.area:<9} {finding.title}")
         if finding.detail:
             for line in _wrap(finding.detail, 62):
                 out.append("             " + line)
+
+    if result.verification is not None:
+        out.append("")
+        out.append("  checked against the domain's own nameservers")
+        for item in result.verification.names:
+            out.append(f"    {item.state:<11} {item.area:<8} {item.reason}")
+        if held:
+            out.append(
+                f"  {held} finding(s) resting on records not confirmed above are held "
+                f"back; --json lists them with their verification state"
+            )
 
     if verbose:
         out.append("")
@@ -350,6 +399,7 @@ def _wrap(text: str, width: int) -> list[str]:
 def cmd_check(args: argparse.Namespace) -> int:
     weights = load_weights_or_exit(args.weights, args.profile)
     notice_if_active(args)
+    notice_if_verify(args)
 
     targets = [normalise_domain(d) for d in args.domains]
     if args.file:
@@ -429,6 +479,16 @@ def read_input_rows(path: str) -> list[dict[str, str]]:
 # empty cell there would read as a confirmed absence, and a timed-out lookup is
 # not one.
 UNKNOWN = "unknown"
+# Written into a column whose area --verify could not confirm against the
+# domain's own nameservers. Neither "no" nor "yes" is established there.
+UNVERIFIED = "unverified"
+UNSETTLED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "MX": ("mx_provider", "mx_count"),
+    "SPF": ("spf_present", "spf_all", "spf_lookups", "spf_permerror"),
+    "DMARC": ("dmarc_present", "dmarc_policy", "dmarc_effective_policy", "dmarc_rua"),
+    "TLS-RPT": ("tlsrpt",),
+    "MTA-STS": ("mtasts",),
+}
 
 
 def result_to_row(result: DomainResult) -> dict[str, str]:
@@ -437,6 +497,7 @@ def result_to_row(result: DomainResult) -> dict[str, str]:
         item.finding.title for item in result.stated_findings if item.weight > 0
     )
     unobserved = set(result.unobserved_areas)
+    unsettled = set(result.unsettled_areas)
     # A key read from a selector that did answer is still an observation, so the
     # cell only turns unknown when nothing usable came back, or when a wildcard
     # makes every answer meaningless. A partial sweep that found nothing is
@@ -446,7 +507,7 @@ def result_to_row(result: DomainResult) -> dict[str, str]:
         result.dkim.wildcard or not dkim_keys
     ):
         dkim_keys = UNKNOWN
-    return {
+    row = {
         # Blank for a non-sending domain: the column reads as cross-comparable
         # and that comparison is meaningless. raw_score carries the ordering.
         "score": "" if result.score is None else str(result.score),
@@ -512,11 +573,16 @@ def result_to_row(result: DomainResult) -> dict[str, str]:
         "all_findings": findings or "none",
         "error": result.error or "",
     }
+    for area in unsettled:
+        for column in UNSETTLED_COLUMNS.get(area, ()):
+            row[column] = UNVERIFIED
+    return row
 
 
 def cmd_batch(args: argparse.Namespace) -> int:
     weights = load_weights_or_exit(args.weights, args.profile)
     notice_if_active(args)
+    notice_if_verify(args)
 
     rows = read_input_rows(args.infile)
     if not rows:
@@ -657,6 +723,7 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
     scored_findings list, which is what carries the weights.
     """
     from .models import (
+        VERIFICATION_CODE_PREFIX,
         Confidence,
         DkimKey,
         DkimResult,
@@ -666,9 +733,11 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
         MtaStsResult,
         MxResult,
         MxTarget,
+        Observation,
         RecordProbe,
         ScoredFinding,
         SpfResult,
+        VerificationResult,
     )
 
     def status(value: Any) -> QueryStatus:
@@ -705,6 +774,8 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
     by_area: dict[str, list[Finding]] = {}
     for item in payload.get("findings") or []:
         rebuilt = finding(item)
+        if rebuilt.code.startswith(VERIFICATION_CODE_PREFIX):
+            continue  # rebuilt below, as part of the verification
         by_area.setdefault(rebuilt.area, []).append(rebuilt)
     core_areas = ("MX", "SPF", "DMARC", "DKIM", "COMBINED")
     extras_findings = [
@@ -737,6 +808,25 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
     else:
         decisive = []
     stored_score = payload.get("score")
+
+    observations = [
+        Observation.from_dict(item)
+        for item in payload.get("observations") or []
+        if isinstance(item, dict)
+    ]
+    verification = None
+    verification_data = payload.get("verification")
+    if isinstance(verification_data, dict):
+        # The pass's own findings belong to the verification, not to any check,
+        # so the rebuilt result raises them exactly once.
+        verification = VerificationResult.from_dict(
+            verification_data,
+            findings=[
+                finding(item)
+                for item in payload.get("findings") or []
+                if str(item.get("code", "")).startswith(VERIFICATION_CODE_PREFIX)
+            ],
+        )
 
     return DomainResult(
         domain=str(payload.get("domain", "")),
@@ -812,6 +902,8 @@ def _result_from_payload(payload: dict[str, Any]) -> DomainResult:
         low_confidence_share=float(payload.get("low_confidence_share", 0.0)),
         error=payload.get("error"),
         passthrough={str(k): str(v) for k, v in (payload.get("passthrough") or {}).items()},
+        observations=observations,
+        verification=verification,
     )
 
 
@@ -964,6 +1056,12 @@ def add_shared_dns_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="enable the MTA-STS policy fetch, which connects to a host the "
         "assessed domain operates. Off by default. Requires authorization.",
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="ask each domain's own nameservers directly for the records the "
+        "findings rest on, and mark anything they do not confirm as unverified",
     )
     parser.add_argument("--weights", help="path to a weights TOML file")
     parser.add_argument(

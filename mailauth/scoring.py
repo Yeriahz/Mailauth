@@ -670,9 +670,14 @@ def score(result: DomainResult, weights: Weights) -> DomainResult:
     # Compounded per area rather than applied once: two unknowns are strictly
     # worse than one, and reading them identically would repeat the mistake this
     # cap exists to fix, one level up.
-    if result.unobserved_areas:
+    #
+    # An area --verify could not confirm (its nameservers disagree, or too few
+    # answered with authority) is capped the same way: its findings stay in the
+    # score, but the answer they rest on is not established.
+    capped = [*result.unobserved_areas, *result.unsettled_areas]
+    if capped:
         ceiling = 1.0
-        for area in result.unobserved_areas:
+        for area in capped:
             ceiling *= weights.area_ceiling(area)
         confidence_value = min(confidence_value, ceiling)
 

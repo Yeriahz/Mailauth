@@ -557,6 +557,16 @@ rationale = """
 Every name under the domain resolves, including ones nobody created. Worth
 raising on its own merits, separately from what it does to DKIM assessment."""
 
+[findings."dns.authoritative_conflict"]
+weight = 0
+confidence = "high"
+rationale = """
+Raised only by --verify: the domain's own nameservers disagree with each other
+or with the resolver about a record a finding rests on. That is a fact about
+the zone, but which answer is right is not, so it carries no weight. The
+findings that rest on the disputed record keep their weights and are kept out
+of the report's sentences until the answers agree."""
+
 # ---------------------------------------------------------------------------
 # MX
 # ---------------------------------------------------------------------------

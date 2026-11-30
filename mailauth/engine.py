@@ -17,13 +17,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from .checks import dkim as dkim_check
 from .checks import dmarc as dmarc_check
 from .checks import extras as extras_check
 from .checks import mx as mx_check
 from .checks import spf as spf_check
-from .dns_client import Resolver, normalise
+from .dns_client import EXTRAS_AREA, RecordingResolver, Resolver, normalise
 from .models import (
     Confidence,
     DomainResult,
@@ -33,6 +34,9 @@ from .models import (
     Severity,
 )
 from .providers import Provider, identify
+
+if TYPE_CHECKING:
+    from .verify import Verifier
 
 CONFIDENCE_ORDER = {Confidence.HIGH: 2, Confidence.MEDIUM: 1, Confidence.LOW: 0}
 
@@ -215,17 +219,27 @@ def check_domain(
     active: bool = False,
     inspect_mx_targets: bool = True,
     passthrough: dict[str, str] | None = None,
+    verifier: Verifier | None = None,
 ) -> DomainResult:
     """Run every check against one domain and return the assembled result.
 
     Scoring is not applied here; scoring.score() takes this result and a weights
     config. Keeping them apart is what lets the same run be re-scored under a
     different profile without re-querying anything.
+
+    Every answer the checks receive is kept on the result as an observation, so
+    each finding can cite the answers it rests on. With a `verifier`, the records
+    the findings rest on are then asked for again from the domain's own
+    nameservers; without one, nothing beyond the checks' own queries is sent.
     """
     domain = normalise(domain)
     now = datetime.now(UTC).isoformat(timespec="seconds")
+    recorder = RecordingResolver(resolver)
 
-    apex = resolver.txt(domain)
+    # The apex TXT answer is the SPF record's source, and doubles as the test of
+    # whether the domain exists at all.
+    recorder.area = "SPF"
+    apex = recorder.txt(domain)
     if apex.status == QueryStatus.NXDOMAIN:
         return DomainResult(
             domain=domain,
@@ -234,6 +248,7 @@ def check_domain(
             posture=Posture.UNRESOLVED,
             error="the domain does not resolve",
             passthrough=dict(passthrough or {}),
+            observations=list(recorder.observations),
         )
     if apex.status.is_our_fault:
         return DomainResult(
@@ -243,16 +258,22 @@ def check_domain(
             posture=Posture.UNRESOLVED,
             error=f"DNS query failed ({apex.status})",
             passthrough=dict(passthrough or {}),
+            observations=list(recorder.observations),
         )
 
-    mx_result = mx_check.check(resolver, domain, inspect_targets=inspect_mx_targets)
+    recorder.area = "MX"
+    mx_result = mx_check.check(recorder, domain, inspect_targets=inspect_mx_targets)
     provider: Provider | None = identify(mx_result.hosts)
 
-    spf_result = spf_check.check(resolver, domain, apex.values)
-    dmarc_result = dmarc_check.check(resolver, domain)
-    dkim_result = dkim_check.check(resolver, domain, provider, extra_selectors)
+    recorder.area = "SPF"
+    spf_result = spf_check.check(recorder, domain, apex.values)
+    recorder.area = "DMARC"
+    dmarc_result = dmarc_check.check(recorder, domain)
+    recorder.area = "DKIM"
+    dkim_result = dkim_check.check(recorder, domain, provider, extra_selectors)
+    recorder.area = EXTRAS_AREA
     extras_result = extras_check.check(
-        resolver, domain, has_mx=bool(mx_result.targets), active=active
+        recorder, domain, has_mx=bool(mx_result.targets), active=active
     )
 
     result = DomainResult(
@@ -270,4 +291,19 @@ def check_domain(
     # Posture first, because the interaction rules read it, then the interaction
     # findings, which need the assembled result to see across checks.
     result = replace(result, posture=determine_posture(result))
-    return replace(result, combo=interaction_findings(result))
+    result = replace(result, combo=interaction_findings(result))
+
+    # Verification runs last so its own answers are filed after every check's,
+    # and so it can find the resolver answer each check actually received.
+    verification = verifier.verify(domain, recorder) if verifier is not None else None
+    result = replace(
+        result, observations=list(recorder.observations), verification=verification
+    )
+
+    # MX records the domain's own nameservers did not settle are read the way
+    # an unreadable MX is: as sending. A non-sending reading would rest on the
+    # very answer that is in doubt, and it ends in lockdown advice.
+    if "MX" in result.unsettled_areas and result.posture != Posture.SENDING:
+        result = replace(result, posture=Posture.SENDING)
+        result = replace(result, combo=interaction_findings(result))
+    return result

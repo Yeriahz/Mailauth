@@ -648,6 +648,286 @@ class ExtrasResult:
 
 
 # ---------------------------------------------------------------------------
+# evidence
+#
+# Every DNS answer a run receives is kept, in the order it arrived, so that a
+# finding can be traced back to exactly the answers it was built from. A claim
+# made about someone's records has to survive the question "how do you know".
+# ---------------------------------------------------------------------------
+
+# The area an observation is filed under is the check that asked for it, with
+# the supporting-record probes split out by name so each lands under the area
+# its findings use. Observations made by the --verify pass are filed under
+# VERIFY_AREA and reach a finding through its NameVerification instead.
+VERIFY_AREA = "VERIFY"
+EVIDENCE_AREAS = ("SPF", "DMARC", "DKIM", "MX", "TLS-RPT", "MTA-STS", "BIMI", "DNSSEC")
+
+# Interaction findings read more than one check, so their evidence is the union
+# of those checks' observations. Kept in step with engine.interaction_findings:
+# a combo code missing from this table falls back to every area, which
+# over-cites rather than under-cites.
+COMBINED_EVIDENCE_AREAS: dict[str, tuple[str, ...]] = {
+    "combo.enforcing_without_dkim": ("DMARC", "DKIM"),
+    "combo.hardfail_never_evaluated": ("SPF",),
+    "combo.enforcing_without_reporting": ("DMARC",),
+    "combo.reporting_never_arrives": ("DMARC",),
+    "combo.no_authentication_at_all": ("MX", "SPF", "DKIM"),
+}
+
+# Findings filed under an area name that no check queries under. dns.wildcard is
+# raised by the DKIM sweep, which is where its evidence lives.
+EVIDENCE_AREA_ALIASES: dict[str, tuple[str, ...]] = {"DNS": ("DKIM",)}
+
+# Codes raised by the verification pass itself. Their evidence is the
+# verification of one name, named in the finding's evidence dict.
+VERIFICATION_CODE_PREFIX = "dns.authoritative_"
+
+
+@dataclass(frozen=True)
+class Observation:
+    """One DNS answer this run received, kept as evidence.
+
+    Recursive observations come from the resolver the run was pointed at and
+    leave the authoritative fields as None. Observations from the --verify pass
+    were asked directly of one of the domain's own nameservers with recursion
+    off; for those, `aa` records whether the server answered with authority,
+    `rcode` the raw response code, and `soa_serial` the zone serial when the
+    response carried one.
+    """
+
+    index: int
+    area: str
+    name: str
+    rdtype: str
+    server: str
+    status: QueryStatus
+    values: list[str] = field(default_factory=list)
+    ttl: int | None = None
+    authenticated: bool = False
+    error: str | None = None
+    at: str = ""
+    from_cache: bool = False
+    aa: bool | None = None
+    rcode: str | None = None
+    soa_serial: int | None = None
+    elapsed_ms: float | None = None
+
+    @property
+    def key(self) -> str:
+        """The question this observation answers, e.g. `_dmarc.example.com TXT`."""
+        return f"{self.name} {self.rdtype}"
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "index": self.index,
+            "area": self.area,
+            "name": self.name,
+            "rdtype": self.rdtype,
+            "server": self.server,
+            "status": str(self.status),
+            "values": list(self.values),
+            "ttl": self.ttl,
+            "authenticated": self.authenticated,
+            "error": self.error,
+            "at": self.at,
+            "from_cache": self.from_cache,
+        }
+        if self.aa is not None:
+            data["aa"] = self.aa
+            data["rcode"] = self.rcode
+            data["soa_serial"] = self.soa_serial
+            data["elapsed_ms"] = self.elapsed_ms
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Observation:
+        ttl = data.get("ttl")
+        serial = data.get("soa_serial")
+        elapsed = data.get("elapsed_ms")
+        aa = data.get("aa")
+        return cls(
+            index=int(data.get("index", 0)),
+            area=str(data.get("area", "")),
+            name=str(data.get("name", "")),
+            rdtype=str(data.get("rdtype", "")),
+            server=str(data.get("server", "")),
+            status=QueryStatus(data.get("status", "error")),
+            values=[str(v) for v in data.get("values") or []],
+            ttl=int(ttl) if ttl is not None else None,
+            authenticated=bool(data.get("authenticated", False)),
+            error=data.get("error"),
+            at=str(data.get("at", "")),
+            from_cache=bool(data.get("from_cache", False)),
+            aa=bool(aa) if aa is not None else None,
+            rcode=data.get("rcode"),
+            soa_serial=int(serial) if serial is not None else None,
+            elapsed_ms=float(elapsed) if elapsed is not None else None,
+        )
+
+
+class VerificationState(StrEnum):
+    """What the domain's own nameservers said about a record this run relied on.
+
+    CONFIRMED needs at least two distinct nameservers answering with authority,
+    agreeing with each other and with the resolver. CONFLICT means some of those
+    answers disagree. UNCONFIRMED is everything else: too few authoritative
+    answers to call it either way.
+    """
+
+    CONFIRMED = "confirmed"
+    CONFLICT = "conflict"
+    UNCONFIRMED = "unconfirmed"
+
+
+# Worst first. A claim resting on several names is only as verified as the least
+# verified of them.
+UNSETTLED_STATES = frozenset({VerificationState.CONFLICT, VerificationState.UNCONFIRMED})
+
+VERIFICATION_RANK: dict[VerificationState, int] = {
+    VerificationState.CONFLICT: 0,
+    VerificationState.UNCONFIRMED: 1,
+    VerificationState.CONFIRMED: 2,
+}
+
+
+@dataclass(frozen=True)
+class NameVerification:
+    """The verification of one name that the findings for `area` rest on."""
+
+    area: str
+    name: str
+    rdtype: str
+    state: VerificationState
+    reason: str
+    zone: str | None = None
+    recursive_ref: int | None = None
+    authoritative_refs: list[int] = field(default_factory=list)
+    # What each nameserver said, in plain words, keyed by nameserver host.
+    answers: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def key(self) -> str:
+        return f"{self.name} {self.rdtype}"
+
+    @property
+    def refs(self) -> list[int]:
+        """Every observation this verification rests on, resolver first."""
+        head = [self.recursive_ref] if self.recursive_ref is not None else []
+        return head + [r for r in self.authoritative_refs if r != self.recursive_ref]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "area": self.area,
+            "name": self.name,
+            "rdtype": self.rdtype,
+            "state": str(self.state),
+            "reason": self.reason,
+            "zone": self.zone,
+            "recursive_ref": self.recursive_ref,
+            "authoritative_refs": list(self.authoritative_refs),
+            "answers": dict(self.answers),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NameVerification:
+        recursive_ref = data.get("recursive_ref")
+        return cls(
+            area=str(data.get("area", "")),
+            name=str(data.get("name", "")),
+            rdtype=str(data.get("rdtype", "")),
+            state=VerificationState(data.get("state", "unconfirmed")),
+            reason=str(data.get("reason", "")),
+            zone=data.get("zone"),
+            recursive_ref=int(recursive_ref) if recursive_ref is not None else None,
+            authoritative_refs=[int(r) for r in data.get("authoritative_refs") or []],
+            answers={str(k): str(v) for k, v in (data.get("answers") or {}).items()},
+        )
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    """The outcome of the --verify pass for one domain."""
+
+    names: list[NameVerification] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+
+    def for_area(self, area: str) -> NameVerification | None:
+        for item in self.names:
+            if item.area == area:
+                return item
+        return None
+
+    def for_key(self, name: str, rdtype: str) -> NameVerification | None:
+        for item in self.names:
+            if item.name == name and item.rdtype == rdtype:
+                return item
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"names": [n.to_dict() for n in self.names]}
+
+    @classmethod
+    def from_dict(
+        cls, data: dict[str, Any], findings: list[Finding] | None = None
+    ) -> VerificationResult:
+        return cls(
+            names=[NameVerification.from_dict(n) for n in data.get("names") or []],
+            findings=list(findings or []),
+        )
+
+
+def finding_areas(finding: Finding) -> tuple[str, ...]:
+    """The observation areas a finding's evidence is drawn from."""
+    if finding.area == "COMBINED":
+        return COMBINED_EVIDENCE_AREAS.get(finding.code, EVIDENCE_AREAS)
+    return EVIDENCE_AREA_ALIASES.get(finding.area, (finding.area,))
+
+
+def finding_verifications(
+    finding: Finding, verification: VerificationResult | None
+) -> list[NameVerification]:
+    """The verified names a finding rests on. Empty when none were verified."""
+    if verification is None:
+        return []
+    if finding.code.startswith(VERIFICATION_CODE_PREFIX):
+        item = verification.for_key(
+            finding.evidence.get("name", ""), finding.evidence.get("rdtype", "")
+        )
+        return [item] if item is not None else []
+    areas = finding_areas(finding)
+    return [item for item in verification.names if item.area in areas]
+
+
+def evidence_refs(
+    finding: Finding,
+    observations: list[Observation],
+    verification: VerificationResult | None = None,
+) -> list[int]:
+    """Indices into `observations` of every answer `finding` rests on.
+
+    The one function that ties a finding to its evidence. An observation's area
+    is the check that asked, so a DMARC finding cites the _dmarc lookup and any
+    reporting authorization lookups, an SPF finding the apex TXT record and
+    every include it walked, and so on. Verified names add the nameservers' own
+    answers on top.
+    """
+    refs: set[int] = set()
+    if not finding.code.startswith(VERIFICATION_CODE_PREFIX):
+        areas = finding_areas(finding)
+        refs.update(o.index for o in observations if o.area in areas)
+    for item in finding_verifications(finding, verification):
+        refs.update(item.refs)
+    return sorted(refs)
+
+
+def combined_state(items: list[NameVerification]) -> VerificationState | None:
+    """The least verified state among `items`, or None when there are none."""
+    if not items:
+        return None
+    return min((i.state for i in items), key=lambda s: VERIFICATION_RANK[s])
+
+
+# ---------------------------------------------------------------------------
 # domain result
 # ---------------------------------------------------------------------------
 
@@ -701,6 +981,12 @@ class DomainResult:
     low_confidence_share: float = 0.0
     error: str | None = None
     passthrough: dict[str, str] = field(default_factory=dict)
+    # Every DNS answer this run received, in arrival order. Findings cite these
+    # by index; see evidence_refs.
+    observations: list[Observation] = field(default_factory=list)
+    # Present only when the run was asked to verify against the domain's own
+    # nameservers (--verify). None is "not checked", never "checked and fine".
+    verification: VerificationResult | None = None
 
     @property
     def stated_findings(self) -> list[ScoredFinding]:
@@ -710,10 +996,43 @@ class DomainResult:
         sweep could not establish (see DkimResult.can_state_absence). Those stay
         in the score, at the confidence the check gave them; they are only kept
         out of sentences that would tell a client their mail is unsigned.
+
+        With --verify, findings resting on a name the domain's own nameservers
+        did not confirm (conflict or unconfirmed) are kept out the same way: the
+        answer they were built from is not established, and a sentence built on
+        it could tell a client a record is missing when it is not.
         """
+        stated = [s for s in self.scored if not self.is_unsettled(s.finding)]
         if self.dkim.can_state_absence:
-            return list(self.scored)
-        return [s for s in self.scored if s.finding.code not in DKIM_ABSENCE_CODES]
+            return stated
+        return [s for s in stated if s.finding.code not in DKIM_ABSENCE_CODES]
+
+    def is_unsettled(self, finding: Finding) -> bool:
+        """True when --verify ran and did not confirm what `finding` rests on.
+
+        The verification pass's own findings describe the disagreement itself,
+        so they are never unsettled.
+        """
+        if finding.code.startswith(VERIFICATION_CODE_PREFIX):
+            return False
+        state = self.verification_for(finding)
+        return state is not None and state in UNSETTLED_STATES
+
+    @property
+    def unsettled_areas(self) -> list[str]:
+        """Areas --verify could not confirm, excluding ones already unobserved.
+
+        An unobserved area already says the lookup failed; saying it twice adds
+        nothing. Empty when the run did not verify.
+        """
+        if self.verification is None:
+            return []
+        unobserved = set(self.unobserved_areas)
+        return [
+            item.area
+            for item in self.verification.names
+            if item.state in UNSETTLED_STATES and item.area not in unobserved
+        ]
 
     @property
     def findings(self) -> list[Finding]:
@@ -725,8 +1044,37 @@ class DomainResult:
             *self.dkim.findings,
             *self.extras.findings,
             *self.combo,
+            *(self.verification.findings if self.verification else []),
         ]
         return sorted(collected, key=lambda f: SEVERITY_RANK[f.severity])
+
+    def evidence_for(self, finding: Finding) -> list[int]:
+        """Indices into `observations` of the answers `finding` rests on."""
+        return evidence_refs(finding, self.observations, self.verification)
+
+    def verification_for(self, finding: Finding) -> VerificationState | None:
+        """The least verified state among the names `finding` rests on.
+
+        None when the run did not verify, or when nothing this finding rests on
+        was among the names verified (DKIM selectors, BIMI, DNSSEC).
+        """
+        return combined_state(finding_verifications(finding, self.verification))
+
+    def _annotate(self, data: dict[str, Any], finding: Finding) -> dict[str, Any]:
+        """Add the evidence trail to one serialised finding.
+
+        Additive only: the finding's own keys, its evidence dict included, are
+        left exactly as Finding.to_dict wrote them.
+        """
+        data["evidence_refs"] = self.evidence_for(finding)
+        if self.verification is not None:
+            items = finding_verifications(finding, self.verification)
+            state = combined_state(items)
+            data["verification"] = {
+                "state": str(state) if state is not None else "not_checked",
+                "names": [item.key for item in items],
+            }
+        return data
 
     @property
     def unobserved_areas(self) -> list[str]:
@@ -800,7 +1148,18 @@ class DomainResult:
             "dmarc": self.dmarc.to_dict(),
             "dkim": self.dkim.to_dict(),
             "extras": self.extras.to_dict(),
-            "findings": [f.to_dict() for f in self.findings],
-            "scored_findings": [s.to_dict() for s in self.scored],
+            "findings": [self._annotate(f.to_dict(), f) for f in self.findings],
+            "scored_findings": [
+                self._annotate(s.to_dict(), s.finding) for s in self.scored
+            ],
             "passthrough": dict(self.passthrough),
+            "observations": [o.to_dict() for o in self.observations],
+            **(
+                {
+                    "verification": self.verification.to_dict(),
+                    "unsettled_areas": self.unsettled_areas,
+                }
+                if self.verification is not None
+                else {}
+            ),
         }

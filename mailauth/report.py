@@ -22,7 +22,15 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .models import Confidence, DomainResult, Posture, Severity
+from .models import (
+    Confidence,
+    DomainResult,
+    Finding,
+    NameVerification,
+    Posture,
+    Severity,
+    VerificationState,
+)
 from .providers import Provider, dns_host_guidance, identify
 from .scoring import DEFAULT_WEIGHTS_PATH
 
@@ -163,6 +171,70 @@ def unobserved_line(area: str) -> str:
     )
 
 
+# -- records the domain's own nameservers did not settle (--verify) ------------
+#
+# A run with a verifier asks the domain's nameservers directly for the records
+# the findings rest on. Where they disagree with each other or with the
+# resolver, or too few of them answer with authority, what this page says about
+# that record is not established, and a record value built on top of it could
+# undo something the domain already has. Those areas keep their description,
+# get a line saying it is unverified, and get no suggested record. A run without
+# a verifier has no verification at all, and every function below returns what
+# it always returned.
+VERIFIED_NOUNS = {
+    "SPF": "SPF record",
+    "DMARC": "DMARC record",
+    "MX": "MX records",
+    "TLS-RPT": "TLS-RPT record",
+    "MTA-STS": "MTA-STS record",
+}
+
+
+def unsettled(result: DomainResult, area: str) -> bool:
+    """True when the domain's nameservers did not confirm what `area` rests on."""
+    return area in result.unsettled_areas
+
+
+def unsettled_line(item: NameVerification) -> str:
+    """The line that marks one area's description as unverified."""
+    noun = VERIFIED_NOUNS.get(item.area, "record")
+    if item.area == "MX":
+        held = " The SPF advice below is built from them, so it is held back too."
+    elif item.area in ("SPF", "DMARC", "TLS-RPT"):
+        held = " Nothing is suggested for it below until that is settled."
+    else:
+        held = ""
+    if item.state == VerificationState.CONFLICT:
+        return (
+            f"The answers for this domain's {noun} do not agree: {item.reason}. "
+            f"Treat what this page says about it as unverified.{held}"
+        )
+    return (
+        f"This domain's {noun} could not be confirmed against its own nameservers, "
+        f"because {item.reason}. Treat what this page says about it as "
+        f"unverified.{held}"
+    )
+
+
+def held_back_lines(result: DomainResult) -> list[str]:
+    """Say which records are not suggested because they were not settled."""
+    lines: list[str] = []
+    if unsettled(result, "MX") and not unsettled(result, "SPF"):
+        lines.append(
+            "No SPF record is suggested on this run: it would be built from the MX "
+            "records, and those could not be settled against the domain's own "
+            "nameservers."
+        )
+    for area in ("SPF", "DMARC", "TLS-RPT"):
+        if unsettled(result, area):
+            lines.append(
+                f"No {VERIFIED_NOUNS[area]} is suggested on this run, because what the "
+                f"domain publishes for it could not be settled against its own "
+                f"nameservers. Re-run the review once they agree."
+            )
+    return lines
+
+
 def strip_test_mode_tag(record: str) -> str:
     """Return `record` with its t tag removed and every other byte left alone.
 
@@ -198,6 +270,10 @@ def dmarc_rollout(domain: str, result: DomainResult) -> list[RecordSuggestion]:
     domain already at p=reject a record that undoes its policy.
     """
     if "DMARC" in unobserved(result):
+        return []
+    # The same reasoning for a record the domain's own nameservers did not
+    # settle: the rollout would start from a state nobody has established.
+    if unsettled(result, "DMARC"):
         return []
     rollout = load_rollout()
     policy = result.dmarc.policy
@@ -483,6 +559,12 @@ def spf_suggestion(
         # this one does is exactly what the failed MX lookup would have shown.
         return suggestions
 
+    # Unsettled SPF has no current state to build from, and unsettled MX leaves
+    # the provider unknown: with no provider the suggestion is the lock-down
+    # `v=spf1 -all`, which would stop a domain that does receive and send mail.
+    if unsettled(result, "SPF") or unsettled(result, "MX"):
+        return suggestions
+
     if not result.spf.records:
         if provider and provider.spf_record:
             suggestions.append(
@@ -634,7 +716,11 @@ def supporting_suggestions(domain: str, result: DomainResult) -> list[RecordSugg
     suggestions: list[RecordSuggestion] = []
     if result.posture != Posture.SENDING:
         return suggestions
-    if not result.extras.tlsrpt.present and "TLS-RPT" not in unobserved(result):
+    if (
+        not result.extras.tlsrpt.present
+        and "TLS-RPT" not in unobserved(result)
+        and not unsettled(result, "TLS-RPT")
+    ):
         suggestions.append(
             RecordSuggestion(
                 host="_smtp._tls",
@@ -658,8 +744,18 @@ def _plain_state(result: DomainResult) -> list[str]:
     """Describe what is currently published, in ordinary language."""
     lines: list[str] = []
     missing = unobserved(result)
+    # Areas --verify did not confirm. A description of a record that is there
+    # stays and is marked unverified; a sentence saying a record is absent is
+    # replaced outright, because that absence is exactly what is not settled.
+    doubt = {
+        item.area: unsettled_line(item)
+        for item in (result.verification.names if result.verification else [])
+        if item.area in result.unsettled_areas
+    }
 
-    if result.mx.null_mx:
+    if "MX" in doubt and not (result.mx.null_mx or result.mx.targets):
+        lines.append(doubt.pop("MX"))
+    elif result.mx.null_mx:
         lines.append(
             "This domain publishes a null MX record, which states that it receives no mail."
         )
@@ -670,8 +766,12 @@ def _plain_state(result: DomainResult) -> list[str]:
         lines.append(unobserved_line("MX"))
     else:
         lines.append("This domain publishes no MX records, so it does not receive mail.")
+    if "MX" in doubt:
+        lines.append(doubt.pop("MX"))
 
-    if not result.spf.records:
+    if "SPF" in doubt and not result.spf.records:
+        lines.append(doubt.pop("SPF"))
+    elif not result.spf.records:
         lines.append(
             "There is no SPF record, so nothing states which servers are allowed to send mail using this domain."
         )
@@ -705,9 +805,13 @@ def _plain_state(result: DomainResult) -> list[str]:
         lines.append(
             f"There is an SPF record listing the authorised senders. {ending} {budget}"
         )
+    if "SPF" in doubt:
+        lines.append(doubt.pop("SPF"))
 
     if "DMARC" in missing:
         lines.append(unobserved_line("DMARC"))
+    elif "DMARC" in doubt and not result.dmarc.record:
+        lines.append(doubt.pop("DMARC"))
     elif not result.dmarc.record:
         lines.append(
             "There is no DMARC record. Nothing tells receiving servers what to do with "
@@ -732,6 +836,8 @@ def _plain_state(result: DomainResult) -> list[str]:
             else "No reporting address is set, so no reports are collected."
         )
         lines.append(f"There is a DMARC record set to {policy_text}. {reporting}")
+    if "DMARC" in doubt:
+        lines.append(doubt.pop("DMARC"))
 
     if result.dkim.wildcard:
         lines.append(
@@ -746,6 +852,8 @@ def _plain_state(result: DomainResult) -> list[str]:
     for area in ("TLS-RPT", "MTA-STS"):
         if area in missing:
             lines.append(unobserved_line(area))
+        elif area in doubt:
+            lines.append(doubt.pop(area))
 
     return lines
 
@@ -826,9 +934,43 @@ def _dkim_state_lines(result: DomainResult) -> list[str]:
     return lines
 
 
-def _observations(result: DomainResult) -> list[tuple[str, str]]:
-    """The gaps, phrased as observations, worst first."""
-    out: list[tuple[str, str]] = []
+# How many answers one finding's evidence line names before deferring to the
+# JSON output, which always carries every one.
+EVIDENCE_SHOWN = 4
+EVIDENCE_VALUE_CHARS = 60
+
+
+def _evidence_item(result: DomainResult, index: int) -> str:
+    """One observation, named by its question rather than its position.
+
+    Positions shift whenever an earlier lookup is skipped, so a line that cited
+    them would change for reasons that have nothing to do with this answer.
+    """
+    obs = result.observations[index]
+    said = str(obs.status).upper()
+    if obs.values:
+        value = obs.values[0]
+        if len(value) > EVIDENCE_VALUE_CHARS:
+            value = value[: EVIDENCE_VALUE_CHARS - 3] + "..."
+        more = f" (+{len(obs.values) - 1})" if len(obs.values) > 1 else ""
+        said = f"{said} `{value}`{more}"
+    return f"`{obs.key}` from {obs.server}: {said}"
+
+
+def evidence_line(result: DomainResult, finding: Finding) -> str:
+    """The DNS answers one finding rests on, for the page. Empty when none."""
+    refs = [r for r in result.evidence_for(finding) if 0 <= r < len(result.observations)]
+    if not refs:
+        return ""
+    shown = [_evidence_item(result, r) for r in refs[:EVIDENCE_SHOWN]]
+    extra = len(refs) - len(shown)
+    tail = f"; and {extra} more answers, listed in the JSON output" if extra > 0 else ""
+    return "Evidence: " + "; ".join(shown) + tail + "."
+
+
+def _observations(result: DomainResult) -> list[tuple[str, str, str]]:
+    """The gaps, phrased as observations, worst first, each with its evidence."""
+    out: list[tuple[str, str, str]] = []
     for item in result.stated_findings:
         if item.weight <= 0:
             continue
@@ -837,7 +979,13 @@ def _observations(result: DomainResult) -> list[tuple[str, str]]:
         suffix = ""
         if item.finding.confidence == Confidence.LOW:
             suffix = " (this one is inferred rather than directly observed)"
-        out.append((item.finding.title + suffix, item.finding.detail))
+        out.append(
+            (
+                item.finding.title + suffix,
+                item.finding.detail,
+                evidence_line(result, item.finding),
+            )
+        )
     return out
 
 
@@ -859,10 +1007,18 @@ def render_markdown(result: DomainResult, firm_name: str | None = None) -> str:
         lines.append("")
         return "\n".join(lines)
 
-    lines.append(
-        "Everything below was read from this domain's public DNS records. Nothing "
-        "was sent to, or requested from, any server this domain operates."
-    )
+    if result.verification is None:
+        lines.append(
+            "Everything below was read from this domain's public DNS records. Nothing "
+            "was sent to, or requested from, any server this domain operates."
+        )
+    else:
+        lines.append(
+            "Everything below was read from this domain's public DNS records. The "
+            "records it rests on were then asked for again, directly, from the "
+            "nameservers that publish this domain's DNS. Those are ordinary DNS "
+            "questions; nothing else was sent to any server this domain operates."
+        )
     lines.append("")
 
     lines.append("## What is published today")
@@ -874,7 +1030,9 @@ def render_markdown(result: DomainResult, firm_name: str | None = None) -> str:
     observations = _observations(result)
     lines.append("## What is missing or incomplete")
     lines.append("")
-    if not observations and unobserved(result) & {"DMARC", "DKIM"}:
+    if not observations and (
+        unobserved(result) & {"DMARC", "DKIM"} or result.unsettled_areas
+    ):
         # The sentence below says DKIM and DMARC are published, which nothing
         # in this run established.
         lines.append(
@@ -890,16 +1048,22 @@ def render_markdown(result: DomainResult, firm_name: str | None = None) -> str:
         )
         lines.append("")
     else:
-        for title_text, detail in observations:
+        for title_text, detail, evidence in observations:
             lines.append(f"**{title_text}**")
             lines.append("")
             if detail:
                 lines.append(detail)
                 lines.append("")
+            if evidence:
+                lines.append(evidence)
+                lines.append("")
 
     # -- the records ------------------------------------------------------
     lines.append("## The records to publish")
     lines.append("")
+    for line in held_back_lines(result):
+        lines.append(line)
+        lines.append("")
 
     spf_records = spf_suggestion(result.domain, result, provider)
     dmarc_records = dmarc_rollout(result.domain, result)
@@ -1030,8 +1194,38 @@ def render_markdown(result: DomainResult, firm_name: str | None = None) -> str:
             f"selector check, which cannot be conclusive from outside."
         )
         lines.append("")
+    held = sum(
+        s.weight for s in result.scored if s.weight > 0 and result.is_unsettled(s.finding)
+    )
+    if held and result.score is not None:
+        lines.append(
+            f"{held} points of the score come from findings about records this "
+            f"domain's own nameservers did not confirm. They are not listed above, "
+            f"because what they say has not been established."
+        )
+        lines.append("")
+    lines.extend(_verification_lines(result))
 
     return "\n".join(lines)
+
+
+def _verification_lines(result: DomainResult) -> list[str]:
+    """What the domain's own nameservers said, per record. Empty without --verify."""
+    if result.verification is None:
+        return []
+    lines = [
+        "The records below were asked for directly from this domain's own "
+        "nameservers. Confirmed means at least two of them answered with "
+        "authority, agreed with each other, and agreed with the public lookup.",
+        "",
+    ]
+    for item in result.verification.names:
+        lines.append(
+            f"- {VERIFIED_NOUNS.get(item.area, item.area)} (`{item.key}`): "
+            f"{item.state}, {item.reason}."
+        )
+    lines.append("")
+    return lines
 
 
 def _render_record(suggestion: RecordSuggestion) -> list[str]:
